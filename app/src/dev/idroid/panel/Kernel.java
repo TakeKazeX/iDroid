@@ -80,9 +80,9 @@ final class Kernel {
             // depends on timing: a Pixel 6 whose shared cache traps on few PAC instructions
             // aborts every time, the same phone kept busy does not. Without Core Animation's
             // asynchronous layers the path is not taken. Like the GPU's options this is a
-            // --guest-env: one of ikernel's 16, not given to the programs --only leaves out,
-            // and replaced by a later one of the same name in ikernel.args.
-            cmd.add("--guest-env");
+            // --system-env: one of ikernel's 16, given to every program whatever --only
+            // names, and replaced by a later one of the same name in ikernel.args.
+            cmd.add("--system-env");
             cmd.add("CA_DISABLE_ASYNCHRONOUS=1");
         }
         if (override == null && port != PanelLink.PORT) {

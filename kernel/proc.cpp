@@ -40,6 +40,7 @@ extern char g_exe_path[1024];
 
 namespace idroid::proc {
 const char* g_guest_env[16];
+bool g_guest_env_all[16];
 int g_nguest_env = 0;
 const char* g_panel_env = nullptr;
 namespace {
@@ -150,22 +151,23 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 17): the --guest-env
-// ones, or none of them when --only names other programs (some daemons do not survive a
-// changed environment), and the panel's, which every program gets. Returns how many.
+// The strings added to a program's environment, into `out` (room for 17): the --system-env
+// ones, the --guest-env ones unless --only names other programs (some daemons do not survive
+// a changed environment), and the panel's, which every program gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
   int n = 0;
-  if (only_matches(gpath))
-    for (int i = 0; i < g_nguest_env; ++i) {
-      // A later --guest-env of the same name replaces this one (ikernel.args, which follows
-      // the app's options, overrides them): a guest's getenv finds the first of a name.
-      const char* eq = strchr(g_guest_env[i], '=');
-      size_t len = eq ? static_cast<size_t>(eq - g_guest_env[i]) + 1 : strlen(g_guest_env[i]) + 1;
-      bool replaced = false;
-      for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
-        replaced = strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
-      if (!replaced) out[n++] = g_guest_env[i];
-    }
+  const bool traced = only_matches(gpath);
+  for (int i = 0; i < g_nguest_env; ++i) {
+    if (!g_guest_env_all[i] && !traced) continue;
+    // A later one of the same name that this program gets replaces this one (ikernel.args,
+    // which follows the app's options, overrides them): a guest's getenv finds the first.
+    const char* eq = strchr(g_guest_env[i], '=');
+    size_t len = eq ? static_cast<size_t>(eq - g_guest_env[i]) + 1 : strlen(g_guest_env[i]) + 1;
+    bool replaced = false;
+    for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
+      replaced = (g_guest_env_all[j] || traced) && strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
+    if (!replaced) out[n++] = g_guest_env[i];
+  }
   if (g_panel_env) out[n++] = g_panel_env;
   return n;
 }

@@ -67,9 +67,12 @@ inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_N
 int assume_identity(uint32_t uid, uint32_t gid);
 // Whether the calling thread acts as an identity it assumed (settid), not as its process.
 bool assumed_identity();
-// --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
-// (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log shows).
+// --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd that
+// --only names (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log
+// shows); --system-env KEY=VALUE: added to every program's, whatever --only names (what the
+// system needs to run, such as the GPU's settings). g_guest_env_all marks the second kind.
 extern const char* g_guest_env[16];
+extern bool g_guest_env_all[16];
 extern int g_nguest_env;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
