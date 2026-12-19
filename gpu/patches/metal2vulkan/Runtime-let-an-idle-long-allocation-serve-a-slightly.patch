@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RandOm <takekazeX@ink2.top>
+Date: Sat, 19 Dec 2026 23:16:40 +0800
+Subject: [PATCH] Runtime: let an idle long allocation serve a slightly shorter
+ take
+
+A long allocation, made for a take longer than ALLOCATION_LEN, served
+only takes of exactly its length. An animation that resizes its scratch
+textures each frame takes a slightly different long length each frame,
+so every frame made allocations of its own and the idle rule freed the
+last frame's: opening and closing a folder of the iOS App Library on an
+Adreno 840 (Liquid Glass's RGBA16Float layers, sized to the folder's
+rect rounded up to 64 pixels) made 126 Private allocations of 16 to
+30 MiB a second, each zeroed by the driver in kgsl_sharedmem_alloc,
+which took 80 % of the submitting ring thread.
+
+An idle long allocation now also serves a long take that leaves at most
+a quarter of its length unused (LONG_SLACK). With it the same animation
+made 71 allocations a second. A live long allocation still serves only
+its own length, and a unit allocation is unchanged.
+
+an_idle_long_allocation_serves_a_slightly_shorter_long_take checks the
+bounds: a take a quarter shorter lands at the allocation's start and
+again once given back, counted a long reuse; a take shorter by more, or
+of a unit's length, does not land there. The device tests of the pool
+(memory, idle, allocation_retries, places, texture_take) on the Adreno
+840, without the validation layer, pass and fail as before the change.
+
+Upstream-Status: Pending
+Signed-off-by: RandOm <takekazeX@ink2.top>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 58 +++++++++++++++++++----
+ 1 file changed, 50 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 9f225d7d69b28e24fb6c682ccb4042f32b5cd2c0..b418ba78d69a7efa50707b007210a71d5f1bf18c 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -38,9 +38,14 @@ use std::time::{Duration, Instant};
+ /// none past the baseline, and 256 MiB about 5 ms; freeing 16 MiB of Shared memory holds one for
+ /// 4.1 ms at the median and up to 19 ms, and 256 MiB for 93 ms at the median and up to 242 ms. So
+ /// allocations are short, and a take longer than one pays its own length
+-/// once: the allocation it makes, a long allocation, serves later takes of that length.
++/// once: the allocation it makes, a long allocation, serves later takes of that length, and while
++/// idle a take a little shorter ([`LONG_SLACK`]).
+ pub(crate) const ALLOCATION_LEN: u64 = 16 << 20;
+ 
++/// The share of an idle long allocation's length a shorter long take may leave unused in it: a
++/// quarter.
++const LONG_SLACK: u64 = 4;
++
+ /// A block's length, and its first byte's offset in its allocation, are multiples of this, or of
+ /// the device's `bufferImageGranularity` where that is larger: no block shares a page of that
+ /// granularity with another, so a block of buffers lies beside a block of optimal images.
+@@ -913,9 +918,19 @@ impl Allocation {
+     }
+ 
+     /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
+-    /// for a take of exactly its length.
++    /// for a take of exactly its length, or, while it is idle, for a long take it holds with at
++    /// most a [`LONG_SLACK`] of its length to spare. An animation that resizes its scratch
++    /// textures each frame takes a slightly different long length each frame; with exact lengths
++    /// alone every frame made and freed its own allocations (a folder opening in the App Library
++    /// on an Adreno 840: 126 allocations of 16 to 30 MiB a second, each zeroed by the driver).
+     fn serves(&self, len: u64) -> bool {
+-        !self.retiring && (self.unit() || self.len == len)
++        !self.retiring
++            && (self.unit()
++                || self.len == len
++                || (self.live == 0
++                    && len > ALLOCATION_LEN
++                    && len <= self.len
++                    && self.len - len <= self.len / LONG_SLACK))
+     }
+ }
+ 
+@@ -959,6 +974,32 @@ fn texture_take_rechecks_before_a_foreground_make() {
+     }
+ }
+ 
++/// An idle long allocation serves a long take that leaves at most a [`LONG_SLACK`] of it unused,
++/// at its start, counted a long reuse, and again once given back. A take that would leave more
++/// unused, and a take no longer than a unit, do not land in it.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn an_idle_long_allocation_serves_a_slightly_shorter_long_take() {
++    let class = MemoryClass::Private;
++    let len = 24 << 20;
++    let pool = Pool::new(None, Counters::new(), 1, 16);
++    pool.stock_recheck_for_test(class, 1, len);
++    let allocation = pool.lock().allocations[class.index()][0].memory;
++    let shortest = len - len / LONG_SLACK;
++    assert!(pool.land_for_test(class, shortest - (64 << 10)).is_none());
++    assert!(pool.land_for_test(class, ALLOCATION_LEN).is_none());
++    for _ in 0..2 {
++        let previous = pool.counters.metrics().private_long_reuses;
++        let memory = pool
++            .land_for_test(class, shortest)
++            .expect("a quarter shorter take");
++        assert_eq!(memory.memory, allocation);
++        assert_eq!(memory.base(), 0);
++        assert_eq!(pool.counters.metrics().private_long_reuses - previous, 1);
++        pool.give_back(memory);
++    }
++}
++
+ /// Stocking a unit need not wake the maker. A true miss still reserves just one number.
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ #[test]
+@@ -1054,7 +1095,8 @@ impl Share {
+ /// The pool: every allocation of each class, and the ranges of each that no block holds.
+ ///
+ /// A take is the first free range of the class's allocations that fits it, in the order the
+-/// allocations were made; a long allocation serves only takes of its own length. Where none fits,
++/// allocations were made; a long allocation serves takes of its own length, and while idle a
++/// long take a little shorter ([`Allocation::serves`]). Where none fits,
+ /// the take makes an allocation itself, of [`ALLOCATION_LEN`] or of its own length where that is
+ /// longer. A block given back is a free range of its allocation at once. The block-maker thread
+ /// ([`run`]) makes an allocation of a class while the class holds no wholly free unit
+@@ -2253,10 +2295,10 @@ impl Pool {
+     }
+ 
+     /// Takes a block of `class` of at least `len` bytes for `core`: the first free range that
+-    /// fits, in the order the allocations were made, a long allocation only for a take of its own
+-    /// length; with no Vulkan call. Where none fits, a range of an allocation made here, of
+-    /// [`ALLOCATION_LEN`] or the block's length where that is longer, which the consumer's
+-    /// [`BlockMappings::map`] maps first, counted at `site`. A block's bytes are undefined.
++    /// fits, in the order the allocations were made, a long allocation only for a take it serves
++    /// ([`Allocation::serves`]); with no Vulkan call. Where none fits, a range of an allocation
++    /// made here, of [`ALLOCATION_LEN`] or the block's length where that is longer, which the
++    /// consumer's [`BlockMappings::map`] maps first, counted at `site`. A block's bytes are undefined.
+     ///
+     /// Err: [`Limit::BlockLen`] past the device's longest allocation or buffer;
+     /// what [`make_allocation`] returns, [`Limit::AllocationAddress`] among
