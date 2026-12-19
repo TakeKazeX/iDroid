@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The private anonymous memory ikernel made lately for a message's out-of-line data, by address:
-// what mach_vm_region answers of it without reading /proc/self/maps. Core Animation's render
-// server asks for the region of every piece of picture data in each transaction it takes, many of
-// them in the same few blocks, and its process has some thousand mappings, whose text before the
-// one asked for the host writes out each time.
+// The private anonymous memory ikernel made lately for a message's out-of-line data or a guest's
+// read-write anonymous mmap, by address: what mach_vm_region answers of it without reading
+// /proc/self/maps. Core Animation's render server asks for the region of every piece of picture
+// data in each transaction it takes, many of them in the same few blocks, and the GPU bundle asks
+// for the pages it just mapped for a no-copy buffer; the process has some thousand mappings, whose
+// text before the one asked for the host writes out each time (the app's SELinux domain refuses
+// PROCMAP_QUERY).
 //
 // A note says "all of [lo, hi) is private anonymous memory as it was made, readable and writable".
 // Whatever changes that memory, its protection or its mapping drops the notes it meets first
