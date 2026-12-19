@@ -39,7 +39,9 @@ enum : uint8_t {  // right types carried by messages (as the receiver sees them)
 };
 
 constexpr uint32_t kDead = UINT32_MAX;
-constexpr uint32_t kDefaultQlimit = 1024;
+// XNU's MACH_PORT_QLIMIT_DEFAULT and MACH_PORT_QLIMIT_MAX. Clients raise the limit relative to
+// the default (CoreMedia's FigRPC server ports: current + 10), so a default at the maximum fails.
+constexpr uint32_t kDefaultQlimit = 5;
 constexpr uint32_t kMaxQlimit = 1024;
 
 struct Desc {

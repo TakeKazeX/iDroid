@@ -572,7 +572,15 @@ static void test_randomized_oracle() {
   std::deque<uint32_t> port_msgs[kPorts];
 
   for (int s = 0; s < kSets; ++s) sets[s] = ipc::port_allocate(3);
-  for (int p = 0; p < kPorts; ++p) ports[p] = ipc::port_allocate(1);
+  // Sends are not drained step by step, so give each port XNU's largest queue limit (with the
+  // default, 5, this single thread would block on a sixth message to one port).
+  auto oracle_port = [] {
+    uint32_t p = ipc::port_allocate(1);
+    const int32_t qlimit = 1024;
+    if (p && ipc::port_set_attributes(p, 1 /*MACH_PORT_LIMITS_INFO*/, &qlimit, 1) != 0) return 0u;
+    return p;
+  };
+  for (int p = 0; p < kPorts; ++p) ports[p] = oracle_port();
 
   uint64_t rng = 0x9e3779b97f4a7c15ull;
   auto next_u32 = [&]() -> uint32_t {
@@ -686,7 +694,7 @@ static void test_randomized_oracle() {
       for (int s : port_sets[p]) set_members[s].erase(p);
       port_sets[p].clear();
       port_msgs[p].clear();
-      ports[p] = ipc::port_allocate(1);
+      ports[p] = oracle_port();
       if (!ports[p]) oracle_ok = false;
     } else {
       // Destroy and recreate a port set while members are queued.
