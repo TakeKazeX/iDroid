@@ -3308,11 +3308,22 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       }
       case 23:  // Darwin IP_STRIPHDR
       case 25:  // Darwin IP_BOUND_IF (one interface)
-      case 28:  // Darwin IP_DONTFRAG
       case 69:  // Darwin IP_NO_IFT_CELLULAR
         if (!get) return Sys::ok();
         policy = true;
         break;
+      case 28: {  // Darwin IP_DONTFRAG: a datagram over the path MTU is EMSGSIZE, never fragments
+        int val = 0;
+        if (get) {
+          socklen_t n = sizeof val;
+          if (getsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &val, &n) < 0) return Sys::fail(d::err(errno));
+          return option_result(a, int{val == IP_PMTUDISC_DO});
+        }
+        if (a[4] < 4) return Sys::fail(d::EINVAL_);
+        if (!copy_in(&val, a[3], sizeof val)) return Sys::fail(d::EFAULT_);
+        val = val ? IP_PMTUDISC_DO : IP_PMTUDISC_WANT;
+        return host(setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &val, sizeof val));
+      }
       case 80:  // Darwin MCAST_JOIN_GROUP
       case 81:  // Darwin MCAST_LEAVE_GROUP
         return mcast_group_option(fd, get, opt == 80, a[3], a[4]);
@@ -3419,12 +3430,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kDarwinIpv6Tclass: opt = IPV6_TCLASS; break;
       case kDarwinIpv6HopLimit: opt = kLinuxIpv6HopLimit; break;
       case 42:  // Darwin IPV6_USE_MIN_MTU (XNU bsd/netinet6/in6.h)
-      case 62:  // Darwin IPV6_DONTFRAG
       case 63:  // Darwin IPV6_PREFER_TEMPADDR
       case 125: // Darwin IPV6_BOUND_IF
         if (!get) return Sys::ok();
         policy = true;
         break;
+      case 62: opt = 62; break;  // Darwin IPV6_DONTFRAG, Linux's by the same number
       case kDarwinIpv62292PktInfo:
       case kDarwinIpv6RecvPktInfo:
         return recv_cmsg_option(fd, a, get, IPPROTO_IPV6, kLinuxIpv6RecvPktInfo,
