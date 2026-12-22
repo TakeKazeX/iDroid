@@ -29,6 +29,7 @@
 #include "../../kernel/battery.h"
 #include "../../kernel/darwin.h"
 #include "../../kernel/hostlink.h"
+#include "../../kernel/network_route.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/torch.h"
 #include "../../kernel/trap.h"
@@ -77,6 +78,8 @@ static std::atomic<uint32_t> g_mock_en0_addr{0};
 static std::atomic<uint32_t> g_mock_en0_mask{0};
 
 namespace trap {
+static AwdlInterface awdl;
+AwdlInterface net_awdl() { return awdl; }
 bool net_en0_ipv4(uint32_t* addr, uint32_t* mask) {
   uint32_t a = g_mock_en0_addr.load(std::memory_order_acquire);
   uint32_t m = g_mock_en0_mask.load(std::memory_order_acquire);
@@ -324,6 +327,16 @@ void test_socket_and_security() {
   wifi::current(&cur);
   check(cur.rssi == -42 && cur.security == wifi::kSecWpa2Psk,
         "invalid security report ignored");
+
+  uint8_t caps[32]{};
+  uint32_t vif[8] = {1, 0, 0, 6};
+  check(!a80211_get(12, caps, sizeof caps).err && !(caps[4] & 1) &&
+            a80211_set(94, vif, sizeof vif).err, "AWDL unavailable without XOS");
+  trap::awdl = {17, 1450};
+  check(!a80211_get(12, caps, sizeof caps).err && (caps[4] & 1) &&
+            !a80211_set(94, vif, sizeof vif).err &&
+            !memcmp(g_guest_mem + 256 + 16, "awdl0", 6), "AWDL virtual interface on XOS");
+  trap::awdl = {};
 
   // STATE (13), ASSOCIATE_RESULT (21), RSSI (16) dBm unit, RSSI_BOUNDS (106).
   int32_t st_data[2] = {};

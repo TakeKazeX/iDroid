@@ -12,6 +12,11 @@ from test_network_dns import PANEL, STUBS as NETWORK_STUBS
 STUBS = dict(NETWORK_STUBS)
 del STUBS["dev.idroid.panel.WifiLink"]
 STUBS.update({
+    "dev.idroid.panel.XosLink": """
+        static void start(android.content.Context c) {}
+        static void stop() {}
+        static int state() { return 0; }
+    """,
     "android.content.Context": """
         public static final int RECEIVER_NOT_EXPORTED = 4;
         public final android.net.ConnectivityManager cm = new android.net.ConnectivityManager();

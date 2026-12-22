@@ -43,6 +43,7 @@
 #include "../../kernel/mig.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
+#include "../../kernel/network_route.h"
 #include "../../kernel/scaler.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
@@ -86,6 +87,7 @@ int deallocate(uint64_t, uint64_t) { return 0; }
 }  // namespace vm
 
 namespace trap {
+AwdlInterface net_awdl() { return {}; }
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!vm::range_in_guest(src, n)) return false;
   iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};

@@ -2,7 +2,8 @@
 
 // iOS's name lookups through Android's resolver, which uses the active network's DNS
 // settings, including Private DNS (net.idroid.resolve4). Two ways in:
-// - DNS-SD getaddrinfo requests from Network.framework, on com.apple.dnssd.service;
+// - DNS-SD getaddrinfo requests from Network.framework, on com.apple.dnssd.service (multicast
+//   DNS names go back to mDNSResponder, which owned the service);
 // - DNS queries from mDNSResponder, which answers libc's getaddrinfo (CFHost, C and C++
 //   HTTP clients; issue #210). It asks the servers of iOS's DNS configuration, which configd
 //   makes from the network services in its store: this daemon publishes en0's (its address
@@ -11,6 +12,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
 #include <dispatch/dispatch.h>
+#include <dns_sd.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -34,6 +36,7 @@ extern xpc_connection_t mach_listener(const char*, dispatch_queue_t, uint64_t)
     __asm__("_xpc_connection_create_mach_service");
 
 static void answer(xpc_connection_t peer, xpc_object_t request);
+static void multicast_stop(xpc_connection_t peer, uint64_t req_id, int all);
 static int serve_queries(void);
 static void publish_service(void);
 
@@ -59,7 +62,10 @@ int main(void) {
     xpc_connection_set_event_handler(peer, ^(xpc_object_t request) {
       xpc_type_t type = xpc_get_type(request);
       if (type == XPC_TYPE_DICTIONARY) answer(peer, request);
-      else if (type == XPC_TYPE_ERROR) xpc_connection_cancel(peer);
+      else if (type == XPC_TYPE_ERROR) {
+        multicast_stop(peer, 0, 1);
+        xpc_connection_cancel(peer);
+      }
     });
     xpc_connection_resume(peer);
   });
@@ -67,18 +73,34 @@ int main(void) {
   dispatch_main();
 }
 
-static void add_record(xpc_object_t results, const char* name, int type, const void* addr) {
+static void add_record(xpc_object_t results, const char* name, int type, const void* addr, uint32_t flags,
+                       uint32_t interface, int32_t error) {
   xpc_object_t rr = xpc_dictionary_create(NULL, NULL, 0);
-  xpc_dictionary_set_uint64(rr, "flags", 2);
+  xpc_dictionary_set_uint64(rr, "flags", flags);
   xpc_dictionary_set_uint64(rr, "rclass", 1);
-  xpc_dictionary_set_uint64(rr, "interface_index", 0);
-  xpc_dictionary_set_int64(rr, "error", addr ? 0 : -65554);
-  xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", addr ? 4 : 0);
+  xpc_dictionary_set_uint64(rr, "interface_index", interface);
+  xpc_dictionary_set_int64(rr, "error", error);
+  xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", !addr ? 0 : type == 28 ? 16 : 4);
   xpc_dictionary_set_uint64(rr, "rtype", type);
   xpc_dictionary_set_string(rr, "rname", name);
   xpc_dictionary_set_uint64(rr, "rprotocol", 1);
   xpc_array_append_value(results, rr);
   xpc_release(rr);
+}
+
+// One of Android's resolver's answers, or that there is none.
+static void add_unicast(xpc_object_t results, const char* name, int type, const void* addr) {
+  add_record(results, name, type, addr, kDNSServiceFlagsAdd, 0, addr ? 0 : kDNSServiceErr_NoSuchRecord);
+}
+
+// Takes over results.
+static void send_results(xpc_connection_t peer, uint64_t req_id, xpc_object_t results) {
+  xpc_object_t event = xpc_dictionary_create(NULL, NULL, 0);
+  xpc_dictionary_set_uint64(event, "id", req_id);
+  xpc_dictionary_set_value(event, "results", results);
+  xpc_connection_send_message(peer, event);
+  xpc_release(results);
+  xpc_release(event);
 }
 
 struct LookupQuery {
@@ -88,6 +110,94 @@ struct LookupQuery {
   uint64_t req_id;
   int want_svcb;
 };
+
+// Names under .local, and lookups scoped to an interface other than en0 (AirDrop's awdl0),
+// are multicast DNS's: mDNSResponder resolves them, through dns_sd.h. As the service this
+// daemon stands in for, a lookup reports answers until its client stops it or goes away.
+struct Multicast {
+  struct Multicast* next;
+  xpc_connection_t peer;
+  uint64_t req_id;
+  DNSServiceRef ref;
+};
+static struct Multicast* multicast;  // multicast_queue()'s
+
+static dispatch_queue_t multicast_queue(void) {
+  static dispatch_queue_t queue;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ queue = dispatch_queue_create("dev.idroid.dns.multicast", NULL); });
+  return queue;
+}
+
+static int is_multicast(const char* name, uint64_t interface) {
+  size_t len = strlen(name);
+  if (len && name[len - 1] == '.') --len;
+  if (len > 6 && !strncasecmp(name + len - 6, ".local", 6)) return 1;
+  return interface && interface != if_nametoindex("en0");
+}
+
+static void multicast_answer(DNSServiceRef ref, DNSServiceFlags flags, uint32_t interface, DNSServiceErrorType error,
+                             const char* name, const struct sockaddr* addr, uint32_t ttl, void* context) {
+  (void)ref, (void)ttl;
+  struct Multicast* m = context;
+  xpc_object_t results = xpc_array_create(NULL, 0);
+  // A lookup that failed as a whole has no address: both families then have none.
+  int v6 = addr && addr->sa_family == AF_INET6, v4 = addr && addr->sa_family == AF_INET;
+  const void* data = error ? NULL : v6 ? (const void*)&((const struct sockaddr_in6*)addr)->sin6_addr
+                                       : v4 ? (const void*)&((const struct sockaddr_in*)addr)->sin_addr : NULL;
+  if (v6 || !v4) add_record(results, name, 28, data, flags, interface, error);
+  if (v4 || !v6) add_record(results, name, 1, data, flags, interface, error);
+  send_results(m->peer, m->req_id, results);
+}
+
+// Ends the peer's lookup req_id, or with all, every one of its lookups.
+static void multicast_stop(xpc_connection_t peer, uint64_t req_id, int all) {
+  xpc_retain(peer);
+  dispatch_async(multicast_queue(), ^{
+    for (struct Multicast** at = &multicast; *at;) {
+      struct Multicast* m = *at;
+      if (m->peer != peer || (!all && m->req_id != req_id)) {
+        at = &m->next;
+        continue;
+      }
+      *at = m->next;
+      DNSServiceRefDeallocate(m->ref);
+      xpc_release(m->peer);
+      free(m);
+    }
+    xpc_release(peer);
+  });
+}
+
+static void multicast_start(xpc_connection_t peer, uint64_t req_id, const char* host, uint64_t interface,
+                            uint64_t flags, uint64_t protocols) {
+  // The request's flags also hold the client library's private ones, such as a shared connection's.
+  const DNSServiceFlags allowed = kDNSServiceFlagsReturnIntermediates | kDNSServiceFlagsSuppressUnusable |
+                                  kDNSServiceFlagsTimeout | kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL;
+  char* name = strdup(host);
+  struct Multicast* m = calloc(1, sizeof *m);
+  if (!name || !m) {
+    free(name);
+    free(m);
+    return;
+  }
+  m->peer = (xpc_connection_t)xpc_retain(peer);
+  m->req_id = req_id;
+  dispatch_async(multicast_queue(), ^{
+    DNSServiceErrorType error = DNSServiceGetAddrInfo(&m->ref, (DNSServiceFlags)flags & allowed, (uint32_t)interface,
+                                                      (DNSServiceProtocol)protocols, name, multicast_answer, m);
+    if (!error && (error = DNSServiceSetDispatchQueue(m->ref, multicast_queue()))) DNSServiceRefDeallocate(m->ref);
+    if (error) {
+      multicast_answer(NULL, 0, (uint32_t)interface, error, name, NULL, 0, m);
+      xpc_release(m->peer);
+      free(m);
+    } else {
+      m->next = multicast;
+      multicast = m;
+    }
+    free(name);
+  });
+}
 
 static void answer(xpc_connection_t peer, xpc_object_t request) {
   const char* command = xpc_dictionary_get_string(request, "command");
@@ -102,14 +212,22 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
     xpc_connection_send_message(peer, reply);
     xpc_release(reply);
   }
+  uint64_t req_id = xpc_dictionary_get_uint64(request, "id");
+  if (command && !strcmp(command, "stop")) multicast_stop(peer, req_id, 0);
   if (!lookup) return;
+  uint64_t interface = xpc_dictionary_get_uint64(params, "interface_index");
+  if (is_multicast(host, interface)) {
+    multicast_start(peer, req_id, host, interface, xpc_dictionary_get_uint64(params, "flags"),
+                    xpc_dictionary_get_uint64(params, "protocols"));
+    return;
+  }
   // Run the blocking Android resolver query concurrently so one slow lookup does not
   // head-of-line block other DNS requests on the same XPC connection.
   struct LookupQuery q;
   memcpy(q.host, host, host_len + 1);
   snprintf(q.name, sizeof q.name, "%s%s", q.host, q.host[host_len - 1] == '.' ? "" : ".");
   q.host_len = host_len;
-  q.req_id = xpc_dictionary_get_uint64(request, "id");
+  q.req_id = req_id;
   q.want_svcb = xpc_dictionary_get_value(params, "service_scheme") != NULL;
   xpc_retain(peer);
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -118,16 +236,11 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
     if (sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) || len < 4)
       len = 0;
     xpc_object_t results = xpc_array_create(NULL, 0);
-    if (q.want_svcb) add_record(results, q.name, 65, NULL);
-    add_record(results, q.name, 28, NULL);
-    if (!len) add_record(results, q.name, 1, NULL);
-    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i]);
-    xpc_object_t event = xpc_dictionary_create(NULL, NULL, 0);
-    xpc_dictionary_set_uint64(event, "id", q.req_id);
-    xpc_dictionary_set_value(event, "results", results);
-    xpc_connection_send_message(peer, event);
-    xpc_release(results);
-    xpc_release(event);
+    if (q.want_svcb) add_unicast(results, q.name, 65, NULL);
+    add_unicast(results, q.name, 28, NULL);
+    if (!len) add_unicast(results, q.name, 1, NULL);
+    for (size_t i = 0; i < len / 4; ++i) add_unicast(results, q.name, 1, &addresses[i]);
+    send_results(peer, q.req_id, results);
     xpc_release(peer);
   });
 }

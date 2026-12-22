@@ -26,6 +26,7 @@
 
 #include "darwin.h"
 #include "log.h"
+#include "network_route.h"
 #include "shm.h"
 #include "signals.h"
 #include "vm.h"
@@ -587,6 +588,8 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       // AES(2), AES_CCM(3), PMGT(6), SHPREAMBLE(9), SHSLOT(10), WPA2(14), WME(17), SGI20(19), SGI40(20).
       static constexpr uint8_t kCaps[] = {2, 3, 6, 9, 10, 14, 17, 19, 20};
       for (uint8_t bit : kCaps) bits[bit / 8] |= static_cast<uint8_t>(1u << (bit % 8));
+      // 24B156 wifip2pd checks capability 32 before requesting virtual role 6.
+      if (trap::net_awdl().index) bits[4] |= 1;
       if (!give_guest(req, bits, sizeof bits)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
@@ -601,8 +604,11 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       return Sys::ok();
     case 5:   // POWERSAVE
     case 18:  // INT_MIT
-    case 96:  // VIRTUAL_IF_ROLE (0 = primary infrastructure interface)
       req.req_val = 0;
+      memcpy(gp<void>(arg), &req, sizeof req);
+      return Sys::ok();
+    case 96:  // VIRTUAL_IF_ROLE
+      req.req_val = !strcmp(req.if_name, "awdl0") ? 6 : 0;
       memcpy(gp<void>(arg), &req, sizeof req);
       return Sys::ok();
     case 97: {  // VIRTUAL_IF_PARENT
@@ -858,6 +864,25 @@ bool push_transition_locked(const Report& prev, const Report& now, uint32_t prev
 
 Sys handle_set_a80211(const A80211Req& req) {
   switch (req.req_type) {
+    case 94: {  // VIRTUAL_IF_CREATE: version, MAC, role, output name (24B156 wifip2pd)
+      if (req.req_len < 32 || !vm::range_in_guest(req.req_data, 32)) return Sys::fail(d::EINVAL_);
+      auto data = gp<uint8_t>(req.req_data);
+      uint32_t role;
+      memcpy(&role, data + 12, sizeof role);
+      if (role != 6 || !trap::net_awdl().index) return Sys::fail(d::ENOTSUP_);
+      memcpy(data + 16, "awdl0", 6);
+      // XNU net/net_kev.h: KEV_DL_IF_ATTACHED, then KEV_DL_LINK_ON.
+      NetEventData iface{};
+      iface.if_family = 2;
+      memcpy(iface.if_name, "awdl", 5);
+      {
+        shm::Hold hold(g_shared->lock);
+        push_shared_event_locked(kKevClassNetwork, kKevSubclassDl, 9, &iface, sizeof iface);
+        push_shared_event_locked(kKevClassNetwork, kKevSubclassDl, kKevDlLinkOn, &iface, sizeof iface);
+      }
+      shm::futex_wake_all(&g_shared->event_seq);
+      return Sys::ok();
+    }
     case 10:   // SCAN_REQ
     case 86: { // SCAN_REQ_MULTIPLE
       if (!powered()) return Sys::fail(d::ENXIO_);
@@ -1229,7 +1254,7 @@ bool handle_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
     A80211Req req{};
     memcpy(&req, gp<void>(arg), sizeof req);
     req.if_name[15] = 0;
-    if (strcmp(req.if_name, "en0") != 0) {
+    if (strcmp(req.if_name, "en0") && (strcmp(req.if_name, "awdl0") || !trap::net_awdl().index)) {
       *out = Sys::fail(d::ENXIO_);
       return true;
     }
@@ -1237,6 +1262,17 @@ bool handle_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
     return true;
   }
   switch (cmd) {
+    case 0x80206931u:  // SIOCADDMULTI / SIOCDELMULTI, Darwin sys/sockio.h
+    case 0x80206932u:
+      if (!vm::range_in_guest(arg, 32)) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      if (memcmp(gp<char>(arg), "awdl0", 6)) return false;
+      // XOS owns the link-layer multicast filter. IPv6 group membership
+      // is managed separately on each socket by IPV6_JOIN_GROUP.
+      *out = trap::net_awdl().index ? Sys::ok() : Sys::fail(d::ENXIO_);
+      return true;
     case 0x80206910u:  // SIOCSIFFLAGS
     case 0x8040691au:  // SIOCAIFADDR
     case 0x8080691au:  // SIOCAIFADDR_IN6

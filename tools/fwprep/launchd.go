@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v37\n"
+const launchdPruneVersion = "p1-2-v38\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -224,7 +224,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.coreservices.useractivityd",
 	"com.apple.carkitd",
 	"com.apple.bluetoothuserd",
-	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
 	"com.apple.analyticsd",
 	"com.apple.privacyaccountingd",
@@ -386,6 +385,8 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
 	"com.apple.rapportd",
+	// Rapport registers AirDrop pairing and pre-pairing services on demand.
+	"com.apple.wifip2pd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -731,6 +732,7 @@ var watchDisabledLabels = []string{
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
 	"com.apple.rapportd",
+	"com.apple.wifip2pd",
 	"com.apple.healthlited",
 	"com.apple.locationd",
 	"com.apple.passd",

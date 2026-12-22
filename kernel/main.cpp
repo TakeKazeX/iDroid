@@ -363,6 +363,7 @@ int main(int argc, char** argv) {
   sandbox::init();
   if (bluetooth::socket_path) bluetooth::audio::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
+  trap::init_network_agents();
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   hostlink::init();
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache

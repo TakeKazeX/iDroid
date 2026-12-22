@@ -3370,7 +3370,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0xc0644e03u: {  // CTLIOCGINFO (struct ctl_info: id, name[96])
           if (!a[2] || !vm::range_in_guest(a[2], 100)) return Sys::fail(d::EFAULT_);
           const char* name = gp<char>(a[2]) + 4;
-          uint32_t id = !strncmp(name, "com.apple.network.statistics", 96) ? 2u : 1u;
+          uint32_t id = !strncmp(name, "com.apple.network.statistics", 96) ? 2u :
+                        !strncmp(name, "com.apple.net.netagent", 96) ? 3u : 1u;
           memcpy(gp<void>(a[2]), &id, 4);
           return Sys::ok();
         }

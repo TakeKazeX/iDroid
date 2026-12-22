@@ -1240,6 +1240,9 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.settings_privilege,
                         "privilege shizuku root adb 权限 提权", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
+                indexSetting(R.string.settings_awdl,
+                        "airdrop awdl xos0 隔空投送", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
                 indexSetting(R.string.location_access,
                         "location gps permission 位置 定位 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
@@ -1825,6 +1828,12 @@ public final class SettingsActivity extends Activity {
             LinearLayout priv = group(null);
             ui.row(priv, getString(R.string.settings_privilege), privilegeStatusText(),
                     R.string.settings_privilege_help, v -> choosePrivilegeMode());
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            ui.switchRow(priv, getString(R.string.settings_awdl), getString(R.string.settings_awdl_detail),
+                    prefs.getBoolean(XosLink.KEY, false), (button, checked) -> {
+                        prefs.edit().putBoolean(XosLink.KEY, checked).apply();
+                        XosLink.refresh();
+                    });
         }
         g = group(null);
         if (current.ios())

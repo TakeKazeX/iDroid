@@ -23,6 +23,63 @@
 
 enum { ip_out_if = 0x25e0 };  // Darwin private IP_OUT_IF
 
+// XNU bsd/net/necp.h, necp_open (501) / necp_client_action (502).
+// An AWDL-bound client must never inherit en0's Internet path.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+// A policy fd is handed to sharingd through a fileport. The receiver
+// must still see the same staged policies after the sender closes its fd.
+static int policy_session(void) {
+  int fd = syscall(522, 0);
+  if (fd < 0) return 1;
+  uint8_t policy[] = {2,4,0,0,0,1,0,0,0, 3,2,0,0,0,0,0, 4,1,0,0,0,1};
+  uint8_t buf[64] = {};
+  uint32_t id = 0, priority = 1;
+  fileport_t port = MACH_PORT_NULL;
+  int bad = syscall(523, fd, 7, &priority, sizeof priority, NULL, 0) ||
+            syscall(523, fd, 1, policy, sizeof policy, &id, sizeof id) || !id ||
+            fileport_makeport(fd, &port);
+  close(fd);
+  if (bad) return 1;
+  fd = fileport_makefd(port);
+  mach_port_deallocate(mach_task_self(), port);
+  if (fd < 0) return 1;
+  bad = syscall(523, fd, 4, NULL, 0, NULL, 0) ||
+        syscall(523, fd, 5, NULL, 0, buf, sizeof buf) || buf[0] != 5 || memcmp(buf + 5, &id, 4) ||
+        syscall(523, fd, 2, &id, 4, buf, sizeof buf) || memcmp(buf, policy, sizeof policy) ||
+        syscall(523, fd, 3, &id, 4, NULL, 0) ||
+        syscall(523, fd, 2, &id, 4, buf, sizeof buf) != -1 || errno != ENOENT;
+  close(fd);
+  printf("NECP policy fileport: %s\n", bad ? "failed" : "ok");
+  return bad;
+}
+
+static int awdl_path(unsigned index) {
+  int fd = syscall(501, 0);
+  if (fd < 0) return 1;
+  uint8_t params[] = {9, 5, 0, 0, 0, 'a', 'w', 'd', 'l', '0'};
+  uint8_t id[16] = {}, result[256] = {};
+  int bad = syscall(502, fd, 1, id, sizeof id, params, sizeof params) != 0;
+  int size = syscall(502, fd, 4, id, sizeof id, result, sizeof result);
+  uint32_t flags = 0, route = 0;
+  for (int pos = 0; pos + 5 <= size;) {
+    uint32_t n;
+    memcpy(&n, result + pos + 1, 4);
+    if (n > size - pos - 5) { bad = 1; break; }
+    if (n == 4 && result[pos] == 7) memcpy(&flags, result + pos + 5, 4);
+    if (n == 4 && result[pos] == 5) memcpy(&route, result + pos + 5, 4);
+    pos += n + 5;
+  }
+  if (index) {
+    bad |= syscall(502, fd, 9, &index, sizeof index, result, sizeof result) != 0 ||
+           memcmp(result, "awdl0", 6) || result[32] != 4;
+  }
+  close(fd);
+  printf("AWDL path index %u flags %x\n", route, flags);
+  return bad || size < 9 || route != index || flags != (index ? 0x2a : 0);
+}
+#pragma clang diagnostic pop
+
 // Darwin arm64 layouts and constants from net/if_mib.h, net/route.h and sys/sockio.h.
 // The iOS SDK omits the routing headers. No external connection is required.
 static int interfaces(void) {
@@ -44,21 +101,38 @@ static int interfaces(void) {
   }
   freeifaddrs(list);
   unsigned index = if_nametoindex("en0");
+  unsigned awdl = if_nametoindex("awdl0");
+  bad |= policy_session() | awdl_path(awdl);
   bad |= !link || !loop || index != 4 || if_nametoindex("lo0") != 1;
   printf("interfaces: lo0 %d en0 %u addr %08x mask %08x\n", loop, index, ntohl(ip), ntohl(mask));
 
   const char* key = "net.link.generic.system.ifcount";
   int mib[6] = {0}, expected[] = {4, 18, 0, 1, 1}, count = 0;
   size_t len = sizeof count, n = 6;
-  bad |= sysctlbyname(key, &count, &len, NULL, 0) || count != 4;
+  bad |= sysctlbyname(key, &count, &len, NULL, 0) || count != (awdl > 4 ? awdl : 4);
   bad |= sysctlnametomib(key, mib, &n) || n != 5 || memcmp(mib, expected, sizeof expected);
   int all[] = {4, 18, 0, 3, 0, 1};
-  unsigned char data[360] = {};
+  unsigned char data[540] = {};
+  size_t bytes = awdl ? 540 : 360;
   len = 0;
-  bad |= sysctl(all, 6, NULL, &len, NULL, 0) || len != sizeof data;
+  bad |= sysctl(all, 6, NULL, &len, NULL, 0) || len != bytes;
   len = sizeof data;
-  bad |= sysctl(all, 6, data, &len, NULL, 0) || len != sizeof data ||
-         memcmp(data, "lo0", 4) || memcmp(data + 180, "en0", 4);
+  bad |= sysctl(all, 6, data, &len, NULL, 0) || len != bytes ||
+         memcmp(data, "lo0", 4) || memcmp(data + 180, "en0", 4) ||
+         (awdl && memcmp(data + 360, "awdl0", 6));
+  int v6 = socket(AF_INET6, SOCK_DGRAM, 0);
+  unsigned bound = awdl ? awdl : index, got = 0;
+  socklen_t size = sizeof got;
+  int copy = dup(v6);
+  bad |= setsockopt(v6, IPPROTO_IPV6, IPV6_BOUND_IF, &bound, sizeof bound) ||
+         getsockopt(copy, IPPROTO_IPV6, IPV6_BOUND_IF, &got, &size) || got != bound;
+  if (awdl) {
+    struct ifreq req = {.ifr_name = "awdl0"};
+    bad |= ioctl(v6, SIOCGIFMTU, &req) || req.ifr_mtu < 1280;
+    printf("awdl0 index %u mtu %d bound %u\n", awdl, req.ifr_mtu, got);
+  }
+  close(copy);
+  close(v6);
   int route[] = {CTL_NET, PF_ROUTE, 0, AF_INET, 2, 2};
   len = sizeof data;
   bad |= sysctl(route, 6, data, &len, NULL, 0) || (len && (len != 140 || data[4] != index));

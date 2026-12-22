@@ -267,6 +267,10 @@ final class HostPrivilege {
         if (l != null) listeners.remove(l);
     }
 
+    static IBinder rootServer() {
+        return directRootBinder;
+    }
+
     static boolean isDirectRootAlive() {
         IBinder b = directRootBinder;
         return b != null && b.isBinderAlive() && b.pingBinder();

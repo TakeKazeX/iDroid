@@ -19,6 +19,7 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -75,6 +76,76 @@ uint32_t dns_scope_id(const char* zone) {
 
 namespace { bool dns_publisher_alive(); }
 
+// XNU bsd/net/network_agent.h. The agent registers on a control socket
+// passed by networkd. Its consumers can be in other guest processes.
+struct BrowseAgent {
+  shm::Lock lock;
+  uint8_t uuid[16];
+  char type[64], required_entitlement[128];
+  uint8_t registration[4096];
+  uint32_t length, generation;
+  sockaddr_un address;
+  socklen_t address_len;
+  struct Request {
+    uint8_t client[16], flow[16], assertion[16];
+    int32_t owner;  // the guest pid that added the client
+    uint32_t size;  // of params; 0: free
+    uint8_t params[4096];
+    uint32_t path_size, revision, assigned_size;
+    uint8_t path[128], assigned[8192];
+  } requests[32];
+};
+enum { kAgentAirDrop, kAgentRapportBrowse, kAgentRapportNet, kAgentCount };
+static BrowseAgent* g_agents[kAgentCount];
+void init_network_agents() {
+  for (auto*& a : g_agents) a = shm::make<BrowseAgent>();
+}
+
+// SIOCGIFAGENTDATA64 (XNU bsd/net/network_agent.h netagent_req64). Network.framework reads the
+// agent of a client's result with it before it asks that agent for a flow.
+Sys net_agent_data(uint64_t arg) {
+  struct Request {
+    uint8_t agent[212];  // struct netagent up to its data's size: uuid, names, flags
+    uint32_t size;
+    uint64_t data;
+  } req;
+  static_assert(sizeof req == 224);
+  if (!copy_in(&req, arg, sizeof req)) return Sys::fail(darwin::EFAULT_);
+  for (auto* a : g_agents) {
+    if (!a) continue;
+    shm::Hold hold(a->lock);
+    if (a->length < 216 || memcmp(req.agent, a->registration, 16)) continue;
+    memcpy(req.agent, a->registration, sizeof req.agent);
+    const uint32_t size = a->length - 216;
+    if (req.size) {
+      if (!req.data || req.size < size) return Sys::fail(darwin::EINVAL_);
+      if (!copy_out(req.data, a->registration + 216, size)) return Sys::fail(darwin::EFAULT_);
+    }
+    req.size = size;
+    return copy_out(arg, &req, sizeof req) ? Sys::ok() : Sys::fail(darwin::EFAULT_);
+  }
+  return Sys::fail(darwin::ENOENT_);
+}
+
+static bool is_agent_owner(const BrowseAgent* a) {
+  if (!a) return false;
+  if (a == g_agents[kAgentAirDrop]) return !strcmp(g_exe_path, "/usr/libexec/sharingd");
+  return (a == g_agents[kAgentRapportBrowse] || a == g_agents[kAgentRapportNet]) &&
+         !strcmp(g_exe_path, "/usr/libexec/rapportd");
+}
+
+static bool has_owned_agent() {
+  return !strcmp(g_exe_path, "/usr/libexec/sharingd") ||
+         !strcmp(g_exe_path, "/usr/libexec/rapportd");
+}
+
+static BrowseAgent* browser_domain(const char* domain) {
+  if (!strncmp(domain, "com.apple.airdrop", 32)) return g_agents[kAgentAirDrop];
+  if (!strncmp(domain, "com.apple.rapport.browse", 32)) return g_agents[kAgentRapportBrowse];
+  if (!strncmp(domain, "com.apple.rapport", 32)) return g_agents[kAgentRapportNet];
+  return nullptr;
+}
+
 // Android publishes LinkProperties independently of the socket's route.
 // During a handover, never take another source's gateway or transport.
 NetworkRoute network_route() {
@@ -96,6 +167,26 @@ NetworkRoute network_route() {
     fclose(f);
   }
   return route;
+}
+
+// Only expose the interface acquired by the panel. Mi Share can own a
+// different xos0, including after a panel crash with a stale snapshot.
+AwdlInterface net_awdl() {
+  char file[path::kMax + 32];
+  snprintf(file, sizeof file, "%s/../network-awdl", path::root());
+  FILE* f = fopen(file, "re");
+  if (!f) return {};
+  unsigned host = 0, mtu = 0, m[6]{};
+  int fields = fscanf(f, "%u %u %x:%x:%x:%x:%x:%x",
+                      &host, &mtu, &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]);
+  fclose(f);
+  if (fields < 2 || host <= 1 || if_nametoindex("xos0") != host) return {};
+  AwdlInterface out{net_host_ifindex_to_guest(host), mtu};
+  if (fields == 8) {
+    for (int i = 0; i < 6; ++i) out.mac[i] = static_cast<uint8_t>(m[i]);
+    out.mac_len = 6;
+  }
+  return out;
 }
 
 namespace {
@@ -190,6 +281,7 @@ struct IcmpState {
 };
 
 struct SocketMeta {
+  std::atomic<uint32_t> ipv6_bound_if{0};
   std::atomic<uint8_t> recv_cmsg_mask{0};
   std::atomic<uint8_t> reuse_mask{0};
   std::atomic<bool> is_icmp_v4{false};
@@ -968,7 +1060,7 @@ uint32_t default_host_ifindex() {
     if (best <= 1) {
       for (ifaddrs* it = list; it; it = it->ifa_next) {
         if (!it->ifa_name || !it->ifa_addr || !(it->ifa_flags & IFF_UP) ||
-            (it->ifa_flags & IFF_LOOPBACK))
+            (it->ifa_flags & IFF_LOOPBACK) || !strcmp(it->ifa_name, "xos0"))
           continue;
         int fam = it->ifa_addr->sa_family;
         if (fam == AF_INET6 || fam == AF_INET) {
@@ -1764,7 +1856,7 @@ struct Address {
   sockaddr* ptr() { return reinterpret_cast<sockaddr*>(&storage); }
 
   // for_bind: the address a socket is bound to (a last symbolic link is not followed).
-  int read(uint64_t addr, uint32_t size, bool for_bind = false) {
+  int read(int fd, uint64_t addr, uint32_t size, bool for_bind = false, uint32_t srcif = 0) {
     if (size < 2) return d::EINVAL_;
     if (!vm::range_in_guest(addr, size)) return d::EFAULT_;
     auto* src = gp<uint8_t>(addr);
@@ -1785,7 +1877,11 @@ struct Address {
           sin6->sin6_addr.s6_addr[2] = 0;
           sin6->sin6_addr.s6_addr[3] = 0;
         }
-        sin6->sin6_scope_id = guest_ifindex_to_host(sin6->sin6_scope_id);
+        if (!srcif) {
+          if (auto meta = socket_meta(fd, false)) srcif = meta->ipv6_bound_if.load();
+        }
+        if (srcif && sin6->sin6_scope_id && srcif != sin6->sin6_scope_id) return d::EINVAL_;
+        sin6->sin6_scope_id = guest_ifindex_to_host(srcif ? srcif : sin6->sin6_scope_id);
       }
     }
     return 0;
@@ -2347,7 +2443,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   if (h.name) {
     if (receive) {
       if (!vm::range_in_guest(h.name, std::min(h.name_len, kAddressMax))) return Sys::fail(d::EFAULT_);
-    } else if (int e = peer.read(h.name, h.name_len)) {
+    } else if (int e = peer.read(fd, h.name, h.name_len)) {
       return Sys::fail(e);
     } else {
       bool done;
@@ -2638,17 +2734,34 @@ bool loopback(const sockaddr_storage& ss) {
   return true;  // not an Internet socket: nothing arrives from outside
 }
 
-// Listening sockets take connections from inside the device only. The firmware's launchd
-// listens for lockdownd (62078) and remote pairing on every interface; on the Android device
-// that would put them on its Wi-Fi. Bound to the loopback interface where the host allows it
+// True when a socket's IPv6 interface binding targets the active awdl0 host link.
+bool awdl_host_ifname(uint32_t bound_if, char out[IFNAMSIZ]) {
+  const auto awdl = net_awdl();
+  if (!awdl.index || bound_if != awdl.index) return false;
+  const uint32_t hif = guest_ifindex_to_host(awdl.index);
+  return hif != 0 && if_indextoname(hif, out) != nullptr;
+}
+
+// Listening sockets take connections from inside the device only, except sockets explicitly
+// bound via IPV6_BOUND_IF to the active awdl0 link. The firmware's launchd listens for
+// lockdownd (62078) and remote pairing on every interface; on the Android device that would
+// put them on its Wi-Fi. Bound to lo (or the awdl0 host interface) where the host allows it
 // (unprivileged since Linux 5.7), so that nothing from outside is even queued; accept_socket
 // turns away what arrives where it does not.
 Sys listen_socket(int fd, int backlog) {
   int domain = 0;
   socklen_t len = sizeof domain;
-  if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6) &&
-      setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) != 0)
-    ILOG(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, strerror(errno));
+  if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6)) {
+    char target[IFNAMSIZ] = "lo";
+    if (domain == AF_INET6) {
+      if (auto meta = socket_meta(fd, false); meta) {
+        if (!awdl_host_ifname(meta->ipv6_bound_if.load(), target))
+          strcpy(target, "lo");
+      }
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, target, strlen(target) + 1) != 0)
+      ILOG(kMissing, "listen fd %d: not bound to %s (%s)", fd, target, strerror(errno));
+  }
   return host(listen(fd, backlog));
 }
 
@@ -2660,9 +2773,19 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   int conn = accept(fd, peer.ptr(), &peer.len);
   if (conn < 0) return Sys::fail(d::err(errno));
   // Through the loopback interface everything is the device's own, whatever address it used.
-  char dev[16] = {};
+  // A socket bound to awdl0 also takes link-local peers arriving on that host interface.
+  char dev[IFNAMSIZ] = {};
   socklen_t dev_len = sizeof dev;
-  bool local = !getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len) && !strcmp(dev, "lo");
+  bool local = false;
+  if (!getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len)) {
+    if (!strcmp(dev, "lo")) {
+      local = true;
+    } else if (auto meta = socket_meta(fd, false); meta) {
+      char awdl_name[IFNAMSIZ] = {};
+      if (awdl_host_ifname(meta->ipv6_bound_if.load(), awdl_name) && !strcmp(dev, awdl_name))
+        local = true;
+    }
+  }
   if (!local && !loopback(peer.storage)) {
     close(conn);
     return Sys::fail(d::err(ECONNABORTED));
@@ -2937,8 +3060,19 @@ Sys tcp_info_option(int fd, const uint64_t* a, bool public_info) {
   }
   sockaddr_storage peer{};
   len = sizeof peer;
-  if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len))
-    info.last_interface = loopback(peer) ? 1 : kInterfaceIndex;
+  if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len)) {
+    if (loopback(peer)) {
+      info.last_interface = 1;
+    } else if (peer.ss_family == AF_INET6 &&
+               reinterpret_cast<const sockaddr_in6*>(&peer)->sin6_scope_id) {
+      info.last_interface =
+          host_ifindex_to_guest(reinterpret_cast<const sockaddr_in6*>(&peer)->sin6_scope_id);
+    } else if (auto m = socket_meta(fd, false); m && m->ipv6_bound_if.load()) {
+      info.last_interface = m->ipv6_bound_if.load();
+    } else {
+      info.last_interface = kInterfaceIndex;
+    }
+  }
   return option_result(a, info);
 }
 
@@ -3064,8 +3198,47 @@ Sys reuse_socket_option(int fd, const uint64_t* a, bool get, bool is_reuseport) 
   return Sys::ok();
 }
 
+void wake_browse_clients(BrowseAgent* browse);
+
+Sys register_browser(int fd, BrowseAgent* browse, const uint8_t* agent, size_t length) {
+  if (!browse || length > sizeof browse->registration) return Sys::fail(d::EINVAL_);
+  sockaddr_un addr{};
+  socklen_t len = sizeof addr;
+  if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) || len <= offsetof(sockaddr_un, sun_path))
+    return Sys::fail(d::EINVAL_);
+  bool ready = false;
+  {
+    shm::Hold hold(browse->lock);
+    memcpy(browse->registration, agent, length);
+    browse->registration[208] |= 1;  // REGISTERED
+    browse->length = length;
+    browse->address = addr;
+    browse->address_len = len;
+    ++browse->generation;
+    if (browse == g_agents[kAgentRapportNet] && length >= 16)
+      memcpy(browse->uuid, browse->registration, 16);
+    ready = browse->length && !memcmp(browse->registration, browse->uuid, 16);
+  }
+  if (ready) wake_browse_clients(browse);
+  return Sys::ok();
+}
+
+Sys assign_browse_result(const uint8_t* data, size_t size);
+
 Sys socket_option(int fd, const uint64_t* a, bool get) {
   int level = a[1], opt = a[2];
+  if (!get && level == 2 && opt == 11 && has_owned_agent()) {
+    if (!vm::range_in_guest(a[3], a[4])) return Sys::fail(d::EFAULT_);
+    auto result = assign_browse_result(gp<uint8_t>(a[3]), a[4]);
+    if (result.err != d::ENOENT_) return result;
+  }
+  if (!get && level == 2 && (opt == 1 || opt == 3) && a[4] >= 216 && vm::range_in_guest(a[3], 216)) {
+    const char* agent = gp<char>(a[3]);
+    if (auto* browse = browser_domain(agent + 16); is_agent_owner(browse)) {
+      if (!vm::range_in_guest(a[3], a[4])) return Sys::fail(d::EFAULT_);
+      return register_browser(fd, browse, gp<uint8_t>(a[3]), a[4]);
+    }
+  }
   int domain;
   socklen_t domain_len = sizeof domain;
   if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &domain_len) < 0) {
@@ -3431,11 +3604,22 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kDarwinIpv6HopLimit: opt = kLinuxIpv6HopLimit; break;
       case 42:  // Darwin IPV6_USE_MIN_MTU (XNU bsd/netinet6/in6.h)
       case 63:  // Darwin IPV6_PREFER_TEMPADDR
-      case 125: // Darwin IPV6_BOUND_IF
         if (!get) return Sys::ok();
         policy = true;
         break;
       case 62: opt = 62; break;  // Darwin IPV6_DONTFRAG, Linux's by the same number
+      case 125: { // Darwin IPV6_BOUND_IF: supply the scope on link-local socket operations.
+        auto meta = socket_meta(fd, !get);
+        if (get) return option_result(a, meta ? meta->ipv6_bound_if.load() : 0u);
+        if (!a[3] || a[4] < 4) return Sys::fail(d::EINVAL_);
+        uint32_t index;
+        if (!copy_in(&index, a[3], sizeof index)) return Sys::fail(d::EFAULT_);
+        if (index && index != 1 && index != kInterfaceIndex && index != net_awdl().index)
+          return Sys::fail(d::ENXIO_);
+        if (!meta) return Sys::fail(d::EBADF_);
+        meta->ipv6_bound_if = index;
+        return Sys::ok();
+      }
       case kDarwinIpv62292PktInfo:
       case kDarwinIpv6RecvPktInfo:
         return recv_cmsg_option(fd, a, get, IPPROTO_IPV6, kLinuxIpv6RecvPktInfo,
@@ -3571,8 +3755,19 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};
       socklen_t size = sizeof peer;
-      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
-      else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
+      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) {
+        const auto awdl = net_awdl();
+        if (awdl.index && peer.ss_family == AF_INET6 &&
+            reinterpret_cast<const sockaddr_in6*>(&peer)->sin6_scope_id &&
+            host_ifindex_to_guest(reinterpret_cast<const sockaddr_in6*>(&peer)->sin6_scope_id) ==
+                awdl.index) {
+          value = static_cast<int>(awdl.index);
+        } else if (auto m = socket_meta(fd, false); awdl.index && m && m->ipv6_bound_if.load() == awdl.index) {
+          value = static_cast<int>(awdl.index);
+        } else {
+          value = kInterfaceIndex;
+        }
+      } else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
     }
     *gp<int>(a[3]) = value;
     return Sys::ok();
@@ -3590,10 +3785,142 @@ struct NecpClient {
   uint8_t id[16];
   bool read;
   bool offered;      // another process may claim it (necp_offer)
+  bool awdl;         // routes through awdl0 instead of en0 (requires_awdl)
   uint16_t nparams;
+  uint32_t revision;    // of the browse result last read
+  BrowseAgent* browse;  // the network agent that serves it, or null
   uint64_t claimer;  // the unique id of the process its creator delegated it to, or 0
   uint8_t params[kNecpParametersMax];
 };
+
+// XNU bsd/net/necp.h: BOUND_INTERFACE (name), REQUIRE_IF_TYPE
+// (IFRTYPE_FUNCTIONAL_WIFI_AWDL), or a local/remote IPv6 endpoint scoped to awdl0.
+// An ordinary client keeps en0.
+bool requires_awdl(const uint8_t* p, size_t size, uint32_t awdl_index) {
+  while (size >= 5) {
+    uint32_t length;
+    memcpy(&length, p + 1, 4);
+    if (length > size - 5) break;
+    if (*p == 9 && length >= 5 && !memcmp(p + 5, "awdl0", 5) && (length == 5 || !p[10])) return true;
+    if (*p == 111 && length == 1 && p[5] == 4) return true;
+    if (awdl_index && (*p == 200 || *p == 201) && length == 28 && p[5] == 28 && p[6] == 30) {
+      uint32_t scope = 0;
+      memcpy(&scope, p + 5 + 24, 4);
+      if (scope == awdl_index) return true;
+    }
+    size -= 5 + length;
+    p += 5 + length;
+  }
+  return false;
+}
+
+void end_browse_flow(BrowseAgent* browse, BrowseAgent::Request& request);
+
+BrowseAgent* browse_client(const uint8_t* id, const uint8_t* params, size_t size) {
+  if (!g_agents[kAgentAirDrop] || size > sizeof(BrowseAgent::Request::params)) return nullptr;
+  std::span<const uint8_t> rest(params, size);
+  while (rest.size() >= 5) {
+    uint32_t n;
+    memcpy(&n, rest.data() + 1, 4);
+    if (n > rest.size() - 5) return nullptr;
+    BrowseAgent* matched = nullptr;
+    if ((rest[0] == 113 || rest[0] == 123) && n == 64) {
+      const char* type = reinterpret_cast<const char*>(rest.data() + 5);
+      auto* browse = browser_domain(type);
+      if (!browse) return nullptr;
+      shm::Hold guard(browse->lock);
+      if (!browse->length || memcmp(browse->registration, browse->uuid, 16) ||
+          strncmp(type, browse->type, 32) || strncmp(type + 32, browse->type + 32, 32)) return nullptr;
+      matched = browse;
+    } else if (rest[0] == 204 && n >= 8 && rest[5 + 1] == 0 /* AF_UNSPEC */) {
+      // NECP_CLIENT_PARAMETER_ADVERTISE_DESCRIPTOR for an application service.
+      uint32_t ep_type = 0;
+      memcpy(&ep_type, rest.data() + 5 + 4, 4);
+      if ((ep_type == 2 /* nw_advertise_descriptor_type_application_service */ ||
+           ep_type == 6 /* NECP_CLIENT_ENDPOINT_TYPE_APPLICATION_SERVICE */) &&
+          g_agents[kAgentRapportNet]) {
+        // Attach even before rapportd registers com.apple.rapport; necp_result
+        // withholds the agent TLV until registration and policy UUID match, and
+        // wake_browse_clients() notifies this client once ready.
+        matched = g_agents[kAgentRapportNet];
+      }
+    }
+    if (matched) {
+      shm::Hold guard(matched->lock);
+      char value[16];
+      if (matched->required_entitlement[0]) {
+        if (!entitlement(g_exe_path, matched->required_entitlement, value, sizeof value))
+          return nullptr;
+      } else if ((matched != g_agents[kAgentRapportBrowse] && matched != g_agents[kAgentRapportNet]) ||
+                 strcmp(g_exe_path, "/usr/libexec/sharingd")) {
+        return nullptr;
+      }
+      for (auto& r : matched->requests) {
+        if (r.size && proc::host_pid_of(r.owner) > 0) continue;
+        // The owner died with it open: end the flow the agent still serves.
+        if (r.size) end_browse_flow(matched, r);
+        memcpy(r.client, id, 16);
+        memcpy(r.params, params, size);
+        r.path_size = r.revision = r.assigned_size = 0;
+        r.owner = proc::self_pid();
+        r.size = size;
+        return matched;
+      }
+      return nullptr;
+    }
+    rest = rest.subspan(5 + n);
+  }
+  return nullptr;
+}
+
+// network_agent.h netagent_session_message_header + netagent_client_message.
+int browse_message(BrowseAgent* browse, BrowseAgent::Request& request, const uint8_t* flow) {
+  struct Message {
+    uint8_t type, flags;
+    uint16_t pad;
+    uint32_t number, error;
+    uint8_t agent[16];
+    uint32_t size;
+    uint8_t client[16];
+  } message{};
+  static_assert(sizeof message == 48);
+  message.type = flow ? 14 : 15;
+  memcpy(message.agent, browse->uuid, 16);
+  message.size = 16;
+  memcpy(message.client, flow ? flow : request.assertion, 16);
+  int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return errno;
+  int error = sendto(fd, &message, sizeof message, MSG_DONTWAIT,
+                     reinterpret_cast<sockaddr*>(&browse->address), browse->address_len) < 0 ? errno : 0;
+  close(fd);
+  if (!error && flow) {
+    memcpy(request.assertion, flow, 16);
+    // Notify the panel's BLE advertiser without changing the published interface.
+    char file[path::kMax + 32];
+    snprintf(file, sizeof file, "%s/../network-awdl", path::root());
+    if (browse == g_agents[kAgentAirDrop]) utimensat(AT_FDCWD, file, nullptr, 0);
+  }
+  return error;
+}
+
+// browse->lock is held.
+void end_browse_flow(BrowseAgent* browse, BrowseAgent::Request& request) {
+  static constexpr uint8_t zero[16]{};
+  if (memcmp(request.flow, zero, 16)) browse_message(browse, request, nullptr);
+  memset(request.flow, 0, sizeof request.flow);
+  memset(request.assertion, 0, sizeof request.assertion);
+  request.assigned_size = 0;
+}
+
+// A forked child that shares the descriptor closes its own: the request stays its creator's.
+void drop_browse(BrowseAgent* browse, const uint8_t* id, bool flow) {
+  shm::Hold guard(browse->lock);
+  for (auto& r : browse->requests) {
+    if (!r.size || r.owner != proc::self_pid() || memcmp(flow ? r.flow : r.client, id, 16)) continue;
+    end_browse_flow(browse, r);
+    if (!flow) r.size = 0;
+  }
+}
 struct NecpFlow {
   uint8_t id[16], client[16];
 };
@@ -3602,12 +3929,14 @@ struct NecpFlow {
 // An anonymous shared mapping is reclaimed with the last process mapping it.
 // Only the pages actually used by these bounded tables are touched.
 struct NecpState {
+  bool observer = false;
   shm::Lock lock;
   std::atomic<size_t> nclients{0};  // also sampled to decide whether to watch
   size_t nflows = 0;
   size_t noffered = 0;
   bool signalled = false;
   NetworkRoute route;
+  AwdlInterface awdl;
   uint32_t generation = 1;
   uint32_t dns_hash = 0;  // active host IPv4 DNS server list digest
   NecpClient client[4096];
@@ -3722,6 +4051,18 @@ void necp_withdraw_claimed(NecpState& state, int fd) {
   }
   if (withdrawn) state.sync(fd);
 }
+// Policy session ABI: XNU bsd/net/necp.h, NECP_SESSION_ACTION_* and
+// NECP_TLV_POLICY_*. Edits are visible to GET/LIST before APPLY_ALL.
+struct SessionPolicy {
+  uint32_t id, size;
+  uint8_t tlvs[1024 + 512 + 4096];  // NECP_MAX_POLICY_SIZE
+};
+struct PolicySession {
+  shm::Lock lock;
+  uint32_t next_id, priority;
+  int32_t owner;
+  SessionPolicy pending[32], applied[32];
+};
 
 struct NecpDescriptor {
   struct Fd {
@@ -3895,6 +4236,60 @@ uint64_t g_route_last_up = 0;      // guarded by g_necp_lock
 NetworkRoute g_route_last;       // guarded by g_necp_lock
 bool g_route_seen_up = false;      // guarded by g_necp_lock
 
+void update_browse_results(NecpState& state) {
+  for (auto& c : state.clients()) {
+    auto* browse = c.browse;
+    if (!c.browse) continue;
+    shm::Hold guard(browse->lock);
+    for (auto& r : browse->requests) {
+      if (r.size && !memcmp(c.id, r.client, 16) && r.revision != c.revision) {
+        c.read = false;
+        c.revision = r.revision;
+      }
+    }
+  }
+}
+
+Sys assign_browse_result(const uint8_t* data, size_t size) {
+  if (size < 32 || size - 32 > sizeof(BrowseAgent::Request::assigned)) return Sys::fail(d::EINVAL_);
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  bool found = false;
+  for (auto* browse : g_agents) {
+    if (!is_agent_owner(browse)) continue;
+    shm::Hold guard(browse->lock);
+    if (memcmp(data, browse->uuid, 16)) continue;
+    auto& requests = browse->requests;
+    auto r = std::find_if(std::begin(requests), std::end(requests), [&](auto& item) {
+      return item.size && !memcmp(data + 16, item.assertion, 16);
+    });
+    if (r == std::end(requests)) continue;
+    r->assigned_size = size - 32;
+    memcpy(r->assigned, data + 32, r->assigned_size);
+    ++r->revision;
+    found = true;
+    break;
+  }
+  if (!found) return Sys::fail(d::ENOENT_);
+  for (auto& desc : g_necp) {
+    shm::Hold hold(desc.state->lock);
+    update_browse_results(*desc.state);
+    desc.state->sync(desc.fds.front().number);
+  }
+  return Sys::ok();
+}
+
+void wake_browse_clients(BrowseAgent* browse) {
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  for (auto& desc : g_necp) {
+    auto& state = *desc.state;
+    shm::Hold hold(state.lock);
+    bool woke = false;
+    for (auto& c : state.clients())
+      if (c.browse == browse) { c.read = false; woke = true; }
+    if (woke) state.sync(desc.fds.front().number);
+  }
+}
+
 void refresh_route() {
   auto route = network_route();
   // A later open can consume the probe's last slot. Only the optional
@@ -3921,12 +4316,20 @@ void refresh_route() {
   }
   // Preserve main's DNS-only changes, and notify same-address transport/cost changes too.
   const uint32_t dns_hash = route.routed() ? host_dns4_hash() : 0;
+  const auto awdl = net_awdl();
   uint32_t generation = 0;
   bool changed = false;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
     necp_withdraw_claimed(state, desc.fds.front().number);
+    update_browse_results(state);
+    state.sync(desc.fds.front().number);
+    if (state.awdl.index != awdl.index) {
+      state.awdl = awdl;
+      for (auto& c : state.clients()) if (c.awdl) c.read = false;
+      state.sync(desc.fds.front().number);
+    }
     bool different = state.route != route || state.dns_hash != dns_hash;
     changed |= different || (generation && generation != state.generation);
     generation = std::max(generation, state.generation + different);
@@ -3945,7 +4348,7 @@ void refresh_route() {
   }
 }
 
-Sys necp_open() {
+Sys necp_open(bool observer) {
   int fd = -1;
   bool was_open = false;
   {
@@ -3960,6 +4363,8 @@ Sys necp_open() {
     }
     auto& desc = g_necp.emplace_back();
     desc.state.reset(new (p) NecpState);
+    desc.state->observer = observer;
+    desc.state->awdl = net_awdl();
     desc.fds.push_back({fd, true});
     was_open = g_has_necp.exchange(true, std::memory_order_acq_rel);
   }
@@ -3967,10 +4372,132 @@ Sys necp_open() {
   return Sys::ok(static_cast<uint64_t>(fd));
 }
 
+// networkd hands an open session to sharingd as a Mach fileport. Use the
+// transferred file itself for state and lifetime, including across exec.
+Sys necp_session_open() {
+  int fd = syscall(SYS_memfd_create, "ikernel-necp-session", 3 /* CLOEXEC | ALLOW_SEALING */);
+  if (fd < 0) return host(fd);
+  if (ftruncate(fd, sizeof(PolicySession)) ||
+      fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)) {
+    int error = errno;
+    close(fd);
+    return Sys::fail(d::err(error));
+  }
+  return Sys::ok(fd);
+}
+
+Sys necp_session_action(const uint64_t* a) {
+  int fd = a[0];
+  char path[48], name[80] = {};
+  snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+  if (readlink(path, name, sizeof name - 1) < 0 || strcmp(name, "/memfd:ikernel-necp-session (deleted)"))
+    return Sys::fail(d::EBADF_);
+  void* p = mmap(nullptr, sizeof(PolicySession), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (p == MAP_FAILED) return Sys::fail(d::err(errno));
+  auto unmap = [](void* addr) { munmap(addr, sizeof(PolicySession)); };
+  std::unique_ptr<void, decltype(unmap)> mapping(p, unmap);
+  auto& s = *static_cast<PolicySession*>(p);
+  shm::Hold hold(s.lock);
+  if (s.owner && s.owner != proc::self_pid()) return Sys::fail(d::EPERM_);
+  uint32_t word = 0;
+  if (a[1] == 2 || a[1] == 3 || a[1] == 7) {
+    if (!a[2] || a[3] < 4) return Sys::fail(d::EINVAL_);
+    if (!copy_in(&word, a[2], 4)) return Sys::fail(d::EFAULT_);
+  }
+  auto output = [&](const void* p, size_t n) {
+    if (!a[4] || a[5] < n) return Sys::fail(d::EINVAL_);
+    return !n || copy_out(a[4], p, n) ? Sys::ok() : Sys::fail(d::EFAULT_);
+  };
+  switch (a[1]) {
+    case 1: {
+      if (!a[2] || !a[3] || a[3] > sizeof(SessionPolicy::tlvs)) return Sys::fail(d::EINVAL_);
+      auto it = std::find_if(std::begin(s.pending), std::end(s.pending), [](auto& item) { return !item.id; });
+      if (it == std::end(s.pending)) return Sys::fail(d::ENOMEM_);
+      if (!copy_in(it->tlvs, a[2], a[3])) return Sys::fail(d::EFAULT_);
+      std::span<const uint8_t> rest(it->tlvs, a[3]);
+      bool result = false;
+      while (!rest.empty()) {
+        if (rest.size() < 5) return Sys::fail(d::EINVAL_);
+        uint32_t n;
+        memcpy(&n, rest.data() + 1, 4);
+        if (n > rest.size() - 5) return Sys::fail(d::EINVAL_);
+        if (rest[0] == 4 && n) result = true;
+        rest = rest.subspan(5 + n);
+      }
+      if (!result) return Sys::fail(d::EINVAL_);
+      uint32_t id = ++s.next_id;
+      auto r = output(&id, 4);
+      if (r.err) return r;
+      it->size = a[3];
+      it->id = id;
+      return Sys::ok();
+    }
+    case 2: case 3: {
+      auto it = std::find_if(std::begin(s.pending), std::end(s.pending), [&](auto& item) { return item.id == word; });
+      if (!word || it == std::end(s.pending)) return Sys::fail(d::ENOENT_);
+      if (a[1] == 2) return output(it->tlvs, std::min<size_t>(it->size, sizeof it->tlvs));
+      it->id = 0;
+      return Sys::ok();
+    }
+    case 4:
+      for (size_t i = 0; i < std::size(s.pending); ++i) {
+        if (s.pending[i].id) s.applied[i] = s.pending[i];
+        else s.applied[i].id = 0;
+      }
+      if (has_owned_agent()) {
+        std::vector<BrowseAgent*> ready;
+        for (auto& policy : s.applied) {
+          if (!policy.id || policy.size > sizeof policy.tlvs) continue;
+          const uint8_t *uuid = nullptr, *type = nullptr;
+          char key[128] = {};
+          std::span<const uint8_t> rest(policy.tlvs, policy.size);
+          while (rest.size() >= 5) {
+            uint32_t n;
+            memcpy(&n, rest.data() + 1, 4);
+            if (n > rest.size() - 5) break;
+            if (rest[0] == 4 && n == 17 && rest[5] == 14) uuid = &rest[6];
+            if (rest[0] == 3 && n >= 2 && !(rest[6] & 1)) {
+              if (rest[5] == 16 && n == 66) type = &rest[7];
+              if (rest[5] == 5 && n > 2 && n - 2 < sizeof key) memcpy(key, &rest[7], n - 2);
+            }
+            rest = rest.subspan(5 + n);
+          }
+          auto* browse = type ? browser_domain(reinterpret_cast<const char*>(type)) : nullptr;
+          if (!uuid || !browse || !is_agent_owner(browse) ||
+              (!key[0] && browse == g_agents[kAgentAirDrop])) continue;
+          shm::Hold guard(browse->lock);
+          memcpy(browse->uuid, uuid, 16);
+          memcpy(browse->type, type, 64);
+          memcpy(browse->required_entitlement, key, sizeof key);
+          if (browse->length && !memcmp(browse->registration, browse->uuid, 16))
+            ready.push_back(browse);
+        }
+        for (auto* browse : ready) wake_browse_clients(browse);
+      }
+      return Sys::ok();
+    case 5: {
+      std::vector<uint8_t> ids;
+      for (const auto& policy : s.pending) {
+        if (!policy.id) continue;
+        ids.insert(ids.end(), {5, 4, 0, 0, 0, 0, 0, 0, 0});
+        memcpy(ids.data() + ids.size() - 4, &policy.id, 4);
+      }
+      return output(ids.data(), ids.size());
+    }
+    case 6:
+      for (auto& policy : s.pending) policy.id = 0;
+      return Sys::ok();
+    case 7: s.priority = word; return Sys::ok();
+    case 8: s.owner = proc::self_pid(); return Sys::ok();
+    case 9: case 10: return Sys::ok();  // obsolete service registration
+    default: return Sys::fail(d::ENOTSUP_);
+  }
+}
+
 // A client's result in XNU's order (necp_update_client_result): its flags, its id, the
 // policy result, then, with a route, the interface it routes through, the effective MTU and
 // that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
-size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out) {
+size_t necp_result(const NecpClient& client, const NecpState& state, uint8_t* out) {
   size_t n = 0;
   auto put = [&](uint8_t type, const void* value, uint32_t length) {
     out[n] = type;
@@ -3979,18 +4506,59 @@ size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out
     n += 5 + length;
   };
   auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
-  put32(7, up ? 0x100024u : 0u);  // FLAGS: HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET
-  put(1, id, 16);             // CLIENT_ID
+  const bool up = client.awdl ? state.awdl.index != 0 : state.route.routed();
+  // Only the default network has global Internet. AWDL is direct, IPv6-only.
+  put32(7, up ? (client.awdl ? 0x2au : 0x100024u) : 0u);
+  put(1, client.id, 16);      // CLIENT_ID
   put32(2, 1);                // POLICY_RESULT: pass
+  if (auto* browse = client.browse) {
+    shm::Hold guard(browse->lock);
+    const bool match = browse->length && !memcmp(browse->registration, browse->uuid, 16);
+    if (match) {
+      uint8_t agent[20];
+      memcpy(agent, &browse->generation, 4);
+      memcpy(agent + 4, browse->uuid, 16);
+      put(6, agent, sizeof agent);
+    }
+  }
   if (up) {
-    put32(5, kInterfaceIndex);  // INTERFACE_INDEX
-    put32(10, 1500);            // EFFECTIVE_MTU
-    const uint32_t iface[2] = {generation, kInterfaceIndex};  // INTERFACE: generation, index
+    const uint32_t index = client.awdl ? state.awdl.index : kInterfaceIndex;
+    put32(5, index);  // INTERFACE_INDEX
+    put32(10, client.awdl ? state.awdl.mtu : 1500);  // EFFECTIVE_MTU
+    const uint32_t iface[2] = {client.awdl ? 1u : state.generation, index};
     put(8, iface, sizeof iface);
+  }
+  if (auto* browse = client.browse) {
+    shm::Hold guard(browse->lock);
+    for (auto& r : browse->requests) {
+      if (!r.size || memcmp(r.client, client.id, 16)) continue;
+      if (n <= sizeof r.path) {
+        r.path_size = n;
+        memcpy(r.path, out, n);
+      } else {
+        r.path_size = 0;
+      }
+      if (!r.assigned_size) break;
+      uint32_t length = 68 + r.assigned_size;
+      out[n++] = 11;  // NECP_CLIENT_RESULT_FLOW
+      memcpy(out + n, &length, 4);
+      n += 4;
+      put(16, r.flow, 16);
+      put32(7, 0xc0);  // assigned and viable
+      uint32_t iface[] = {1, state.awdl.index};
+      put(8, iface, sizeof iface);
+      uint8_t agent[20];
+      memcpy(agent, &browse->generation, 4);
+      memcpy(agent + 4, browse->uuid, 16);
+      put(6, agent, sizeof agent);
+      memcpy(out + n, r.assigned, r.assigned_size);
+      n += r.assigned_size;
+      break;
+    }
   }
   return n;
 }
-constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
+constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8 + 25;
 
 // The process a client's parameters delegate it to: NECP_CLIENT_PARAMETER_DELEGATED_UPID, its
 // unique id. 0: none. A value shorter than the id is not one, as in XNU.
@@ -4054,6 +4622,7 @@ Sys necp_claim(NecpDescriptor& to, const uint8_t* id) {
   start_route_watch();  // subscribe before sampling
   refresh_route();
   shm::Hold hold(state.lock);
+  client.awdl = requires_awdl(client.params, client.nparams, state.awdl.index);
   state.client[state.nclients] = client;
   ++state.nclients;
   for (const auto& f : flows)
@@ -4093,7 +4662,11 @@ Sys necp_action(const uint64_t* a) {
       iface = {"en0", kInterfaceIndex, state.generation, state.route.functional_type(), 0, flags, 1500};
     }
     else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
-    else return Sys::fail(d::ENOENT_);
+    else {
+      auto awdl = net_awdl();
+      if (!awdl.index || req_index != awdl.index) return Sys::fail(d::ENOENT_);
+      iface = {"awdl0", awdl.index, 1, 4, 0, 0x2200, awdl.mtu};  // IPv6, multicast
+    }
     memset(buf, 0, size);
     memcpy(buf, &iface, sizeof iface);
     return Sys::ok();
@@ -4120,10 +4693,55 @@ Sys necp_action(const uint64_t* a) {
   auto clients = state.clients();
   auto flows = state.flows();
   Sys result = Sys::ok();
+  if (action == 4 && state.observer && has_owned_agent() && a[2]) {
+    for (auto* browse : g_agents) {
+      if (!is_agent_owner(browse)) continue;
+      shm::Hold guard(browse->lock);
+      for (auto& r : browse->requests) {
+        if (!r.size || !r.path_size || (memcmp(id, r.flow, 16) && memcmp(id, r.client, 16))) continue;
+        if (size < r.path_size) return Sys::fail(d::EINVAL_);
+        memcpy(buf, r.path, r.path_size);
+        return Sys::ok(r.path_size);
+      }
+    }
+  }
   switch (action) {
+    case 3: {  // COPY_PARAMETERS, including an agent looking up a flow it serves
+      if (!size || !a[4]) return Sys::fail(d::EINVAL_);
+      if (const auto* c = state.find(id)) {
+        if (size < c->nparams) return Sys::fail(d::EINVAL_);
+        memcpy(buf, c->params, c->nparams);
+        result = Sys::ok(c->nparams);
+        break;
+      }
+      if (!has_owned_agent()) return Sys::fail(d::ENOENT_);
+      for (auto* browse : g_agents) {
+        if (!is_agent_owner(browse)) continue;
+        shm::Hold guard(browse->lock);
+        for (auto& r : browse->requests) {
+          if (!r.size || (memcmp(id, r.client, 16) && memcmp(id, r.flow, 16))) continue;
+          if (size < r.size) return Sys::fail(d::EINVAL_);
+          memcpy(buf, r.params, r.size);
+          return Sys::ok(r.size);
+        }
+      }
+      return Sys::fail(d::ENOENT_);
+    }
+    case 8: {  // COPY_AGENT
+      for (auto* browse : g_agents) {
+        if (!browse) continue;
+        shm::Hold guard(browse->lock);
+        if (!browse->length || memcmp(id, browse->registration, 16)) continue;
+        if (size < browse->length) return Sys::fail(d::EINVAL_);
+        memcpy(buf, browse->registration, browse->length);
+        return Sys::ok();
+      }
+      return Sys::fail(d::ENOENT_);
+    }
     case 1: {  // ADD
       if (clients.size() == std::size(state.client)) return Sys::fail(d::ENOMEM_);
       NecpClient c{};
+      c.awdl = requires_awdl(buf, size, state.awdl.index);
       if (!fill_random(c.id, 16)) return Sys::fail(d::EIO_);
       c.id[9] &= ~1;
       c.nparams = static_cast<uint16_t>(size);
@@ -4139,6 +4757,7 @@ Sys necp_action(const uint64_t* a) {
         c.offered = true;
         ++state.noffered;
       }
+      c.browse = browse_client(c.id, buf, size);
       memcpy(id, c.id, 16);
       state.client[clients.size()] = c;
       state.nclients = clients.size() + 1;
@@ -4148,20 +4767,13 @@ Sys necp_action(const uint64_t* a) {
       auto c = std::find_if(clients.begin(), clients.end(), [&](const auto& c) { return !memcmp(c.id, id, 16); });
       if (c == clients.end()) return Sys::fail(d::ENOENT_);
       if (c->offered) necp_withdraw(c->id);
+      if (c->browse) drop_browse(c->browse, c->id, false);
       state.remove(c->id);
       stop_unused_route_watch();
       break;
     }
-    case 3: {  // COPY_PARAMETERS
-      if (!size || !a[4]) return Sys::fail(d::EINVAL_);
-      const auto* c = state.find(id);
-      if (!c) return Sys::fail(d::ENOENT_);
-      if (size < c->nparams) return Sys::fail(d::EINVAL_);
-      memcpy(buf, c->params, c->nparams);
-      result = Sys::ok(c->nparams);
-      break;
-    }
     case 18:  // REMOVE_FLOW
+      if (auto* c = state.find(id); c && c->browse) drop_browse(c->browse, id, true);
       state.nflows = std::remove_if(flows.begin(), flows.end(),
           [&](const auto& f) { return !memcmp(f.id, id, 16); }) - flows.begin();
       break;
@@ -4176,8 +4788,11 @@ Sys necp_action(const uint64_t* a) {
       }
       if (!c) return Sys::fail(d::ENOENT_);
       if (action != 4 && c->read) return Sys::ok();  // nothing new
-      uint8_t out[kNecpResultMax];
-      size_t n = necp_result(c->id, state.route.routed(), state.generation, out);
+      uint8_t small[kNecpResultMax];
+      std::vector<uint8_t> large;
+      if (c->browse) large.resize(kNecpResultMax + 73 + sizeof(BrowseAgent::Request::assigned));
+      auto* out = c->browse ? large.data() : small;
+      size_t n = necp_result(*c, state, out);
       if (size < n) {
         if (action == 26) c->read = true;
         state.sync(fd);
@@ -4195,12 +4810,26 @@ Sys necp_action(const uint64_t* a) {
       if (flows.size() == std::size(state.flow)) return Sys::fail(d::ENOMEM_);
       if (!fill_random(buf + 16, 16)) return Sys::fail(d::EIO_);
       buf[25] |= 1;  // a flow's id
+      if (client->browse && (buf[32] & (4 | 8))) {  // flags: BROWSE, RESOLVE
+        auto* browse = client->browse;
+        shm::Hold guard(browse->lock);
+        if (memcmp(buf, browse->uuid, 16)) return Sys::fail(d::ENOENT_);
+        for (auto& r : browse->requests) {
+          if (!r.size || memcmp(r.client, id, 16)) continue;
+          int error = browse_message(browse, r, (buf[32] & 2) ? id : buf + 16);
+          if (error) return Sys::fail(d::err(error));
+          memcpy(r.flow, buf + 16, 16);
+          break;
+        }
+      }
       NecpFlow f{};
       memcpy(f.id, buf + 16, 16);
       memcpy(f.client, client->id, 16);
       state.flow[state.nflows++] = f;
       break;
     }
+    case 11:  // COPY_ROUTE_STATISTICS
+      return Sys::fail(d::ENOTSUP_);
     default: return Sys::fail(d::ENOTSUP_);
   }
   state.sync(fd);
@@ -4436,7 +5065,8 @@ void necp_route_event() {
   for (ssize_t pos = 0; pos < n;) {
     const auto* e = reinterpret_cast<const inotify_event*>(buf + pos);
     if ((e->mask & IN_Q_OVERFLOW) ||
-        (e->len && (!strcmp(e->name, "network-v4") || !strcmp(e->name, "network-dns")))) {
+        (e->len && (!strcmp(e->name, "network-v4") || !strcmp(e->name, "network-dns") ||
+                    !strcmp(e->name, "network-awdl")))) {
       refresh_route();
       break;
     }
@@ -4508,6 +5138,10 @@ void net_fd_closed(int fd) {
   if (!desc) return;
   std::erase(desc->fds, fd);
   if (desc->fds.empty()) {
+    {
+      shm::Hold hold(desc->state->lock);
+      for (auto& c : desc->state->clients()) if (c.browse) drop_browse(c.browse, c.id, false);
+    }
     std::erase_if(g_necp, [](const auto& d) { return d.fds.empty(); });
     stop_unused_route_watch();
     g_has_necp = !g_necp.empty();
@@ -4806,9 +5440,13 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      bool awdl = ep.srcif && ep.srcif != kInterfaceIndex;
+      if ((awdl && ep.srcif != net_awdl().index) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
-      int e = dst.read(ep.dst, ep.dst_len);
+      int e = dst.read(fd, ep.dst, ep.dst_len, false, ep.srcif);
+      if (!e && awdl && (dst.storage.ss_family != AF_INET6 ||
+          !is_ipv6_link_scoped(reinterpret_cast<sockaddr_in6*>(dst.ptr())->sin6_addr.s6_addr)))
+        e = d::err(ENETUNREACH);
       if (!e && dst.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(dst);
       // WebKit retries QUIC path migration indefinitely without NECP flow
       // registrations. Let its TCP candidate win before it starts migrating.
@@ -4821,7 +5459,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
           e = d::err(ENETUNREACH);
       }
       if (!e && ep.src) {
-        e = src.read(ep.src, ep.src_len, true);
+        e = src.read(fd, ep.src, ep.src_len, true, ep.srcif);
         if (!e && src.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(src);
         bool done = false;
         if (!e) e = lo_route(fd, src, true, &done);
@@ -4838,11 +5476,24 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     }
     case B_bind: case B_connect: case B_connect_nocancel: {
       Address addr;
-      int e = addr.read(a[1], a[2], n == B_bind);
+      int e = addr.read(fd, a[1], a[2], n == B_bind);
       if (e == d::EAFNOSUPPORT_ && n != B_bind && gp<uint8_t>(a[1])[1] == 32) {
         if (a[2] >= 8 && vm::range_in_guest(a[1], 8)) {
           uint32_t ctl_id = 0;
           memcpy(&ctl_id, gp<uint8_t>(a[1]) + 4, 4);
+          if (ctl_id == 3) {
+            // Autobind a datagram endpoint so another process can deliver
+            // network agent messages after the control fd crosses a fileport.
+            int endpoint = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+            if (endpoint < 0) { *out = host(endpoint); return true; }
+            sockaddr_un name{};
+            name.sun_family = AF_UNIX;
+            int err = bind(endpoint, reinterpret_cast<sockaddr*>(&name), offsetof(sockaddr_un, sun_path));
+            if (!err) err = dup3(endpoint, fd, O_CLOEXEC);
+            *out = err < 0 ? Sys::fail(d::err(errno)) : Sys::ok();
+            close(endpoint);
+            return true;
+          }
           ctl_connect(fd, ctl_id);
         }
         kevent::socket_connecting(fd);
@@ -4929,7 +5580,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         return true;
       }
       Address addr;
-      int e = a[4] ? addr.read(a[4], a[5]) : 0;
+      int e = a[4] ? addr.read(fd, a[4], a[5]) : 0;
       bool done;
       if (!e && a[4]) {
         e = lo_route(fd, addr, false, &done);
@@ -5019,7 +5670,9 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;
-    case B_necp_open: *out = necp_open(); return true;
+    case B_necp_open: *out = necp_open(a[0] & 1); return true;
+    case B_necp_session_open: *out = necp_session_open(); return true;
+    case B_necp_session_action: *out = necp_session_action(a); return true;
     case B_necp_client_action: *out = necp_action(a); return true;
     default: return false;
   }

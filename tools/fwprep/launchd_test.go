@@ -274,7 +274,7 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		"com.apple.icloud.searchpartyd",
 		"com.apple.financed", "com.apple.ScreenTimeAgent", "com.apple.dmd", "com.apple.homed",
 		"com.apple.deviceconfigurationd", "com.apple.DeviceConfigurationAgent",
-		"com.apple.rapportd",
+		"com.apple.rapportd", "com.apple.wifip2pd",
 		"com.apple.biomed", "com.apple.searchd", "com.apple.spotlight.IndexAgent",
 		"com.apple.accessoryd",
 	}

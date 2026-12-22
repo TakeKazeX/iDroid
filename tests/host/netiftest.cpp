@@ -17,6 +17,7 @@ namespace idroid::path { const char* root() { return "/"; } size_t root_len() { 
 namespace idroid::trap {
 static NetworkRoute fixture;
 NetworkRoute network_route() { return fixture; }
+AwdlInterface net_awdl() { return {}; }
 uint32_t net_guest_ifindex_to_host(uint32_t) { return 0; }
 uint32_t net_host_ifindex_to_guest(uint32_t) { return 0; }
 bool net_loopback(const sockaddr_storage&) { return false; }

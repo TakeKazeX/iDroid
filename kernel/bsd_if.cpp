@@ -2,7 +2,7 @@
 
 // Interface and routing queries for configd and getifaddrs. Layouts and numbers are
 // Darwin arm64's, from XNU bsd/net/{if,if_var,if_mib,if_media,if_dl,route}.h and
-// bsd/sys/sockio.h. The single Ethernet interface has the index NECP reports.
+// bsd/sys/sockio.h. Interface indices agree with NECP COPY_INTERFACE.
 #include <arpa/inet.h>
 #include <cerrno>
 #include <ifaddrs.h>
@@ -147,16 +147,17 @@ struct In6Addr {
   uint8_t addr[16], mask[16];
 };
 
-// The IPv6 addresses of the host interface behind en0.
-std::vector<In6Addr> en0_ipv6() {
+std::vector<In6Addr> interface_ipv6(uint32_t index) {
   std::vector<In6Addr> found;
-  const uint32_t host = net_guest_ifindex_to_host(kEn0Index);
+  const uint32_t host = net_guest_ifindex_to_host(index);
   char name[IF_NAMESIZE];
   if (host <= 1 || !if_indextoname(host, name)) return found;
   ifaddrs* list = nullptr;
   if (getifaddrs(&list)) return found;
   for (auto* i = list; i; i = i->ifa_next) {
     if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET6 || !i->ifa_netmask || strcmp(i->ifa_name, name))
+      continue;
+    if (index != kEn0Index && !IN6_IS_ADDR_LINKLOCAL(&reinterpret_cast<sockaddr_in6*>(i->ifa_addr)->sin6_addr))
       continue;
     In6Addr a;
     memcpy(a.addr, &reinterpret_cast<sockaddr_in6*>(i->ifa_addr)->sin6_addr, 16);
@@ -205,7 +206,8 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
   const uint8_t* en0_mac = device_id::mac_wifi();
-  const std::vector<In6Addr> en0_v6 = (af == 0 || af == 30) ? en0_ipv6() : std::vector<In6Addr>{};
+  const auto awdl = net_awdl();
+  const auto awdl_v6 = awdl.index ? interface_ipv6(awdl.index) : std::vector<In6Addr>{};
 
   std::vector<uint8_t> out;
   out.reserve(512);
@@ -274,8 +276,8 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
     // source, and callers look a socket's local address up here (CoreUtils'
     // SocketGetInterfaceInfo, for AirPlay). Link-local ones carry en0's scope, as
     // getsockname reports them.
-    if (index == kEn0Index && (af == 0 || af == 30)) {
-      for (const auto& v6 : en0_v6) {
+    if (index != 1 && (af == 0 || af == 30)) {
+      for (const auto& v6 : index == kEn0Index ? interface_ipv6(index) : awdl_v6) {
         constexpr size_t amsg_len = 20 + 2 * 28;
         size_t abase = out.size();
         out.resize(abase + amsg_len, 0);
@@ -288,7 +290,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
         memcpy(a + 4, &aaddrs, 4);
         memcpy(a + 12, &index, 2);
         put_sin6(a + 20, v6.mask, 0);
-        put_sin6(a + 48, v6.addr, v6.addr[0] == 0xfe && (v6.addr[1] & 0xc0) == 0x80 ? kEn0Index : 0);
+        put_sin6(a + 48, v6.addr, v6.addr[0] == 0xfe && (v6.addr[1] & 0xc0) == 0x80 ? index : 0);
       }
     }
   };
@@ -297,6 +299,9 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
             htonl(0x7f000001u), htonl(0xff000000u), false);
   append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(info), 1500, en0_mac, 6,
             info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
+  if (awdl.index) {
+    append_if(awdl.index, "awdl0", 6, 0x8863, awdl.mtu, awdl.mac, awdl.mac_len, false, 0, 0, false);
+  }
 
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
@@ -351,9 +356,10 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
 Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   if (n < 5 || name[2] != 0) return Sys::fail(d::ENOENT_);
+  const auto awdl = net_awdl();
   // net.link.generic.system.ifcount (IFMIB_SYSTEM=1, IFMIB_IFCOUNT=1): highest if_index.
   if (n == 5 && name[3] == 1 && name[4] == 1) {
-    int32_t ifcount = 4;
+    int32_t ifcount = std::max(4u, awdl.index);
     return read_blob(&ifcount, sizeof ifcount, oldp, oldlenp);
   }
   const NetIfInfo info = net_if_info();
@@ -363,20 +369,21 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     size_t base = dst.size();
     dst.resize(base + kSize, 0);
     uint8_t* p = dst.data() + base;
-    const char* ifn = (idx == 1) ? "lo0" : "en0";
+    const char* ifn = (idx == 1) ? "lo0" : idx == 4 ? "en0" : "awdl0";
     memcpy(p, ifn, strlen(ifn));
-    uint32_t flags = (idx == 1) ? 0x8049u : static_cast<uint32_t>(en0_flags(info));
+    uint32_t flags = (idx == 1) ? 0x8049u : idx == 4 ? en0_flags(info) : 0x8863u;
     memcpy(p + 20, &flags, 4);
     uint8_t* d = p + 52;
     d[0] = (idx == 1) ? 0x18 : 0x06;  // ifi_type (IFT_LOOP / IFT_ETHER)
     d[3] = (idx == 1) ? 0 : 6;        // ifi_addrlen
     d[4] = (idx == 1) ? 0 : 14;       // ifi_hdrlen
-    uint32_t mtu = (idx == 1) ? 16384u : 1500u;
+    uint32_t mtu = (idx == 1) ? 16384u : idx == 4 ? 1500u : awdl.mtu;
     memcpy(d + 8, &mtu, 4);
     if (idx == 1 || idx == 4) interface_stats(d, true, idx == 1);
   };
   if (n == 6 && name[3] == 2 && name[5] == 1) {  // IFMIB_IFDATA, idx, IFDATA_GENERAL
-    if (name[4] != 1 && name[4] != 4) return Sys::fail(d::ENOENT_);
+    if (name[4] != 1 && name[4] != 4 && (!awdl.index || name[4] != int(awdl.index)))
+      return Sys::fail(d::ENOENT_);
     std::vector<uint8_t> out;
     append_mib(out, name[4]);
     return read_blob(out.data(), out.size(), oldp, oldlenp);
@@ -385,6 +392,7 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     std::vector<uint8_t> out;
     append_mib(out, 1);
     append_mib(out, 4);
+    if (awdl.index) append_mib(out, awdl.index);
     return read_blob(out.data(), out.size(), oldp, oldlenp);
   }
   return Sys::fail(d::ENOENT_);
@@ -527,19 +535,24 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     *out = interface_list(arg);
     return true;
   }
+  if (cmd == 0xc0e069a8u) {  // SIOCGIFAGENTDATA64: names an agent, not an interface
+    *out = net_agent_data(arg);
+    return true;
+  }
   // A single ifreq (or the same name prefix in the larger requests).
   char name[17] = {};
   if (!copy_in(name, arg, 16)) { *out = Sys::fail(d::EFAULT_); return true; }
   bool lo = !strcmp(name, "lo0");
-  if (!lo && strcmp(name, "en0")) { *out = Sys::fail(d::ENXIO_); return true; }
+  const auto awdl = !strcmp(name, "awdl0") ? net_awdl() : AwdlInterface{};
+  if (!lo && !awdl.index && strcmp(name, "en0")) { *out = Sys::fail(d::ENXIO_); return true; }
   auto answer = [&](const auto& v) {
     *out = copy_out(arg + 16, &v, sizeof v) ? Sys::ok() : Sys::fail(d::EFAULT_);
     return true;
   };
-  int32_t mtu = lo ? 16384 : 1500;
+  int32_t mtu = lo ? 16384 : awdl.index ? awdl.mtu : 1500;
   switch (cmd) {
     case 0xc0206911u:  // SIOCGIFFLAGS
-      return answer(static_cast<int16_t>(lo ? 0x8049 : en0_flags(net_if_info())));
+      return answer(static_cast<int16_t>(lo ? 0x8049 : awdl.index ? 0x8863 : en0_flags(net_if_info())));
     case 0xc0206922u: {  // SIOCGIFDSTADDR: Ethernet is not point-to-point
       if (!lo) { *out = Sys::fail(d::EADDRNOTAVAIL_); return true; }
       uint8_t sa[16];
@@ -574,7 +587,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc0206923u:  // SIOCGIFBRDADDR
     case 0xc0206925u: {  // SIOCGIFNETMASK
       NetIfInfo info = lo ? NetIfInfo{htonl(0x7f000001), htonl(0xff000000), 0} : net_if_info();
-      if (!info.addr || (lo && cmd == 0xc0206923u)) {
+      if (awdl.index || !info.addr || (lo && cmd == 0xc0206923u)) {
         *out = Sys::fail(d::EADDRNOTAVAIL_);
         return true;
       }
@@ -587,19 +600,19 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
       int32_t devmtu[] = {mtu, 68, mtu};
       return answer(devmtu);
     }
-    case 0xc020695bu:  // SIOCGIFCAP
-    case 0xc020698eu: return answer(uint64_t{0});  // SIOCGIFEFLAGS
-    case 0xc020698au: return answer(lo || net_if_info().addr ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
+    case 0xc020695bu: return answer(uint64_t{0});  // SIOCGIFCAP
+    case 0xc020698eu: return answer(awdl.index ? 0x1e0000ull : 0ull);  // SIOCGIFEFLAGS, XNU if_private.h IFEF_AWDL_MASK
+    case 0xc020698au: return answer(lo || awdl.index || net_if_info().addr ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
     case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
-    case 0xc02069a0u: return answer(uint32_t{!lo && network_route().expensive()});  // SIOCGIFEXPENSIVE
+    case 0xc02069a0u: return answer(uint32_t{!lo && !awdl.index && network_route().expensive()});  // SIOCGIFEXPENSIVE
     case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (WIFI=3 when Wi-Fi bridge enabled)
-      uint32_t sub = (!lo && wifi::enabled()) ? 3u : 0u;
+      uint32_t sub = (awdl.index || (!lo && wifi::enabled())) ? 3u : 0u;
       uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, sub};
       return answer(kind);
     }
     // The functional classification is the one Network.framework already gets
     // from NECP COPY_INTERFACE. It is independent of the Ethernet medium.
-    case 0xc02069adu: return answer(lo ? 1u : network_route().functional_type());  // SIOCGIFFUNCTIONALTYPE
+    case 0xc02069adu: return answer(lo ? 1u : awdl.index ? 4u : network_route().functional_type());  // SIOCGIFFUNCTIONALTYPE
     case 0xc02c6938u:  // SIOCGIFMEDIA
     case 0xc02c6948u: {  // SIOCGIFXMEDIA
       if (lo) { *out = Sys::fail(d::ENXIO_); return true; }
@@ -610,12 +623,12 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         return true;
       }
       const auto route = network_route();
-      const int32_t media = route.media(wifi::enabled());
+      const int32_t media = awdl.index ? 0x80 : route.media(wifi::enabled());
       if (count > 0 && list && !copy_out(list, &media, sizeof media)) {
         *out = Sys::fail(d::EFAULT_);
         return true;
       }
-      bool up = route.addr != 0 || (wifi::enabled() && wifi::associated());
+      bool up = awdl.index || route.addr != 0 || (wifi::enabled() && wifi::associated());
       int32_t result[] = {media, 0, up ? 3 : 1, up ? media : 0, 1};
       return answer(result);
     }

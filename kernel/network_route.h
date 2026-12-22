@@ -32,4 +32,11 @@ struct NetworkRoute {
   }
 };
 NetworkRoute network_route();
+
+struct AwdlInterface {
+  uint32_t index = 0, mtu = 0;
+  uint8_t mac[6]{};
+  uint8_t mac_len = 0;
+};
+AwdlInterface net_awdl();
 }  // namespace idroid::trap

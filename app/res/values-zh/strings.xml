@@ -405,6 +405,8 @@
     <string name="safemode_body_loaded">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n已加载插件：%1$s\n\n请打开 Sileo 卸载不兼容的插件，然后注销桌面。</string>
     <string name="safemode_body_unknown">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n请打开 Sileo 卸载最近安装的插件，然后注销桌面。</string>
     <string name="settings_privilege">特权桥接底座（Shizuku / Root）</string>
+    <string name="settings_awdl">隔空投送链路（实验性）</string>
+    <string name="settings_awdl_detail">需要 XOS 服务和直连 Root 或 Shizuku Root。iOS 运行时占用 AWDL，可能影响 Wi-Fi 和小米互传。打开分享面板可触发 30 秒蓝牙广播。文件收发尚未验证。</string>
     <string name="settings_privilege_help">可选的增强后端，通过 Shizuku 或 Direct Root 提供免限频 Wi-Fi 扫描与特权 Wi-Fi 状态读取；关闭或未授权时始终回落到标准 Android SDK。</string>
     <string name="settings_priv_mode_off">关闭（标准 Android SDK）</string>
     <string name="settings_priv_mode_auto">自动（优先已授权 Shizuku 或直连 Root）</string>

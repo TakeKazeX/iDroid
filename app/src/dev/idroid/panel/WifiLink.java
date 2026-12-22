@@ -111,7 +111,10 @@ final class WifiLink {
         Context app = c.getApplicationContext();
         WifiLink link;
         synchronized (WifiLink.class) {
-            if (ios) HostPrivilege.onWifiLinkStarted(c);
+            if (ios) {
+                HostPrivilege.onWifiLinkStarted(c);
+                XosLink.start(app);
+            }
             if (instance != null) return;
             instance = link = new WifiLink(app);
         }
@@ -141,6 +144,7 @@ final class WifiLink {
                     link.lock.notifyAll();
                 }
             }
+            XosLink.stop();
             HostPrivilege.onWifiLinkStopped();
         }
         if (link != null) link.shutdown();

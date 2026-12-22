@@ -50,6 +50,7 @@
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
+#include "network_route.h"
 #include "object_list.h"
 #include "path.h"
 #include "proc.h"
@@ -586,6 +587,7 @@ struct InputRegistry {
 InputRegistry* g_inputs;
 
 bool published(const Node& n) {
+  if (n.name == "awdl0") return trap::net_awdl().index != 0;
   if (!n.hotplug()) return true;
   shm::Hold hold(g_inputs->lock);
   return g_inputs->device(n).flags & 1;
@@ -983,6 +985,28 @@ void add_network_stack() {
       iface.parent = ctl_idx;
       g_nodes[ctl_idx].children.push_back(if_idx);
       g_nodes.push_back(std::move(iface));
+      // wifip2pd matches the virtual interface by IOInterfaceName, while
+      // network clients also look it up by BSD Name. XOS owns its lifetime.
+      Node awdl;
+      awdl.name = "awdl0";
+      awdl.cls = "IO80211VirtualInterface";
+      awdl.chain = g_nodes[if_idx].chain;
+      awdl.chain.insert(awdl.chain.begin(), awdl.cls);
+      awdl.id = ++top;
+      awdl.planes = 1;
+      awdl.parent = ctl_idx;
+      awdl.props.t = Value::kDict;
+      awdl.props.dict = {{"IOClass", str(awdl.cls.c_str())},
+                         {"IOProviderClass", str("IO80211Controller")},
+                         {"IOInterfaceName", str("awdl0")},
+                         {"BSD Name", str("awdl0")},
+                         {"IOInterfaceNamePrefix", str("awdl")},
+                         {"IOInterfaceUnit", num(0, 32)},
+                         {"IOInterfaceType", num(6, 32)},
+                         {"IOPrimaryInterface", flag(false)},
+                         {"IO80211VirtualInterfaceRole", str("AirLink")}};
+      g_nodes[ctl_idx].children.push_back(static_cast<int>(g_nodes.size()));
+      g_nodes.push_back(std::move(awdl));
       return;
     }
     // configd's SCNetworkInterfaceCreateWithIONetworkInterfaceObject walks up two
@@ -2088,6 +2112,7 @@ struct Connection {
   int car_source = 0;
   carplay::TouchLayout car_layout{};
   uint64_t report_queue = 0;
+  uint64_t wifi_event_mem[2] = {};
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
   int package_fd = -1;  // to the daemon of a package's service (iokit_package.h); -1: none, or lost
 };
@@ -5644,6 +5669,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(kFrameInfoQueueBytes);
         return true;
       }
+      if (n.cls == "IO80211VirtualInterface" && (mtype == 1 || mtype == 2)) {
+        // Apple80211EventMonitoringInitIOUC maps two shared buffers (types 1 and 2).
+        constexpr uint64_t kWifiEventBytes = 16 * 1024;
+        uint64_t& slot = c.wifi_event_mem[mtype - 1];
+        if (!slot) {
+          if (vm::map_anon(&slot, kWifiEventBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
+            out.ret = kIOReturnNoMemory;
+            return true;
+          }
+          if (mtype == 1) *reinterpret_cast<uint32_t*>(slot) = static_cast<uint32_t>(kWifiEventBytes - 12);
+        }
+        out.u64(slot);
+        out.u64(kWifiEventBytes);
+        return true;
+      }
       if (mtype != 0) {
         out.ret = kIOReturnUnsupported;
         return true;
@@ -5727,6 +5767,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         conn->report_queue = 0;
         close_user_device(*conn);
       }
+      if (rq.id == 2816 && conn && g_nodes[conn->node].cls == "IO80211VirtualInterface") {
+        for (uint64_t& slot : conn->wifi_event_mem) {
+          if (slot) vm::deallocate(slot, 16 * 1024);
+          slot = 0;
+        }
+      }
       if (rq.id == 2816 && conn) {
         auto& cn = *conn;
         if (g_nodes[cn.node].hotplug()) {
@@ -5785,7 +5831,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnNoDevice;
         return true;
       }
-      if (conforms(g_nodes[node], "IO80211Controller") || conforms(g_nodes[node], "IO80211Interface")) {
+      if ((conforms(g_nodes[node], "IO80211Controller") || conforms(g_nodes[node], "IO80211Interface")) &&
+          !(g_nodes[node].cls == "IO80211VirtualInterface" && trap::net_awdl().index != 0)) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
@@ -5997,6 +6044,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           obytes = so;
           inband_out = static_cast<uint32_t>(so.size());
         }
+      } else if (cls == "IO80211VirtualInterface") {
+        // Apple80211EventMonitoringInitIOUC queries selector 5 (useIOUCEventPipe,
+        // 1-byte output struct) and registers its async event callback on selector 2.
+        // XOS owns link state.
+        if (selector == 5 && !obytes.empty()) obytes[0] = 1;
       } else if (cls == "IOHIDResource") {
         out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);
         if (out.ret) return true;

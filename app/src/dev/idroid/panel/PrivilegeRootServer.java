@@ -31,7 +31,7 @@ import java.util.List;
 
 /**
  * UID-0 Binder server for Direct Root ({@code su -> app_process}) mode, strictly scoped to the
- * three privileged Wi-Fi operations consumed by {@link WifiLink}.
+ * Wi-Fi queries and the opt-in XOS session. Also used as a Shizuku Root UserService.
  */
 @SuppressLint({"PrivateApi", "NewApi", "SoonBlockedPrivateApi", "BlockedPrivateApi", "DiscouragedPrivateApi"})
 public final class PrivilegeRootServer extends Binder {
@@ -43,6 +43,26 @@ public final class PrivilegeRootServer extends Binder {
     static final int CODE_WIFI_SCAN_RESULTS = IBinder.FIRST_CALL_TRANSACTION + 2; // 3
     static final int CODE_WIFI_CONNECTION_INFO = IBinder.FIRST_CALL_TRANSACTION + 3; // 4
     static final int CODE_SHUTDOWN = IBinder.FIRST_CALL_TRANSACTION + 4; // 5
+    static final int CODE_XOS = IBinder.FIRST_CALL_TRANSACTION + 5;
+    static final int CODE_XOS_MDNS = IBinder.FIRST_CALL_TRANSACTION + 6;  // one way
+    private XosSession xos;
+
+    private synchronized int setXos(boolean enable, int uid) {
+        if (xos != null) {
+            xos.close();
+            xos = null;
+        }
+        if (!enable) return 0;
+        try {
+            xos = new XosSession(uid);
+            return xos.prepare();
+        } catch (RemoteException | java.io.IOException | RuntimeException e) {
+            Log.e(TAG, "AWDL unavailable", e);
+            if (xos != null) xos.close();
+            xos = null;
+            return 0;
+        }
+    }
 
     /** Public no-arg constructor required by Shizuku UserService. */
     public PrivilegeRootServer() {
@@ -119,8 +139,36 @@ public final class PrivilegeRootServer extends Binder {
             }
             return true;
         }
-        if (code == CODE_SHUTDOWN) {
+        if (code == CODE_XOS) {
             data.enforceInterface(DESCRIPTOR);
+            int uid = Binder.getCallingUid();
+            long ident = Binder.clearCallingIdentity();
+            try {
+                int index = setXos(data.readInt() != 0, uid);
+                reply.writeNoException();
+                reply.writeInt(index);
+                reply.writeString(index != 0 && xos != null ? xos.mac() : "");
+            } finally {
+                Binder.restoreCallingIdentity(ident);
+            }
+            return true;
+        }
+        if (code == CODE_XOS_MDNS) {
+            data.enforceInterface(DESCRIPTOR);
+            byte[] payload = data.createByteArray(), peer = data.createByteArray();
+            synchronized (this) {
+                try {
+                    if (xos != null) xos.sendMdns(payload, peer);
+                } catch (java.io.IOException e) {
+                    Log.w(TAG, "Sending multicast DNS to an AWDL peer", e);
+                }
+            }
+            return true;
+        }
+        // Shizuku UserService's destroy transaction.
+        if (code == CODE_SHUTDOWN || code == 16777115) {
+            if (code == CODE_SHUTDOWN) data.enforceInterface(DESCRIPTOR);
+            setXos(false, 0);
             if (reply != null) {
                 reply.writeNoException();
             }
@@ -238,6 +286,7 @@ public final class PrivilegeRootServer extends Binder {
         try {
             clientLife.linkToDeath(() -> {
                 Log.i(TAG, "Client app process died; exiting UID-0 server");
+                server.setXos(false, 0);
                 System.exit(0);
             }, 0);
         } catch (RemoteException e) {
