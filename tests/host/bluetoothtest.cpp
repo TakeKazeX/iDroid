@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -38,6 +39,14 @@ static bool ready(int fd, int timeout = 3000) {
   int result = poll(&p, 1, timeout);
   assert(result >= 0);
   return result != 0;
+}
+
+// The controller serves HCI commands before the panel. Wait until it has taken what the panel
+// sent, so that a command written after this is handled after it.
+static void drained(int fd) {
+  int left = -1;
+  for (int i = 0; i < 3000 && !ioctl(fd, TIOCOUTQ, &left) && left; ++i) usleep(1000);
+  assert(!left);
 }
 
 static Bytes event(int fd) {
@@ -184,6 +193,7 @@ int main() {
   assert(event(rx) == seen);
   command(0x200c, {0,0});
   send_bytes(senders, sender);
+  drained(senders);
   assert(!ready(rx, 25));
   command(0x200c, {1,0});
   assert(ready(server));
@@ -593,6 +603,7 @@ int main() {
   for (uint8_t size : {0, 12}) {
     resume(true, size == 12, true);
     send_bytes(offer, {'S',size});
+    drained(offer);
     command(0x1408, {1,0}, 0x0c);
     send_bytes(tx, {1,0x13,4,3,1,0,1});
     assert(event(rx) == Bytes({4,15,4,0,1,0x13,4}));
