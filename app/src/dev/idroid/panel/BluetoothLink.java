@@ -139,7 +139,38 @@ final class BluetoothLink {
         if (classic != null) shutdown(classic.getFileDescriptor());
         if (visibility != null) shutdown(visibility.getFileDescriptor());
         if (gatt != null) shutdown(gatt.getFileDescriptor());
+        senders(null);
         peers.clear();
+    }
+
+    private static LocalSocket senders;
+
+    private static synchronized void senders(LocalSocket next) {
+        if (senders != null) try { senders.close(); } catch (IOException ignored) { }
+        senders = next;
+    }
+
+    /** Passes on an AirDrop sender XosLink's scan has seen: the guest's own scans are limited. */
+    static synchronized void reportSender(ScanResult result) {
+        if (senders == null) return;
+        try {
+            byte[] packet = packet(result);
+            if (packet != null) Os.write(senders.getFileDescriptor(), packet, 0, packet.length);
+        } catch (ErrnoException | IOException e) {
+            // A full socket drops this record. ikernel connects again after a closed one.
+            if (!(e instanceof ErrnoException) || ((ErrnoException) e).errno != OsConstants.EAGAIN) senders(null);
+        }
+    }
+
+    private static byte[] packet(ScanResult result) {
+        ScanRecord record = result.getScanRecord();
+        BluetoothDevice device = result.getDevice();
+        if (record == null || device == null) return null;
+        // Android 12-14 has no public address type. Use the public
+        // encoding in iOS and retain the real device for connectGatt.
+        int addressType = Build.VERSION.SDK_INT >= 35 ? device.getAddressType() : 0;
+        return BluetoothDiscovery.record(MacAddress.fromString(device.getAddress()).toByteArray(),
+                addressType, result.isConnectable(), result.getRssi(), record.getBytes());
     }
 
     void input() {
@@ -220,7 +251,8 @@ final class BluetoothLink {
         p.events = (short) OsConstants.POLLIN;
         StructPollfd[] fds = {p};
         Os.fcntlInt(fd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
-        // 'P' for power, 'I' for Inquiry, 'V' for visibility, 'C' for Classic, 'G' for GATT.
+        // 'P' for power, 'I' for Inquiry, 'V' for visibility, 'C' for Classic, 'G' for GATT,
+        // 'N' for AirDrop senders nearby.
         // A silent connection is LE. Ignore transient filter changes.
         boolean explicit = Os.poll(fds, 350) != 0;
         if (explicit) {
@@ -248,6 +280,13 @@ final class BluetoothLink {
                 }
             }
             if (length != 1) return false;
+            if (msg[0] == 'N') {
+                synchronized (this) {
+                    if (closed) return false;
+                    senders(peer);
+                }
+                return true;
+            }
             if (msg[0] == 'J') {
                 // Only an accepted, foreground Inquiry can start an iAP
                 // listener. This second socket survives Inquiry Complete.
@@ -393,19 +432,12 @@ final class BluetoothLink {
             @Override public void onScanResult(int type, ScanResult result) {
                 if (closed || stopped) return;
                 try {
-                    ScanRecord record = result.getScanRecord();
-                    BluetoothDevice device = result.getDevice();
-                    if (record == null || device == null) return;
-                    // Android 12-14 has no public address type. Use the public
-                    // encoding in iOS and retain the real device for connectGatt.
-                    int addressType = Build.VERSION.SDK_INT >= 35 ? device.getAddressType() : 0;
-                    byte[] packet = BluetoothDiscovery.record(MacAddress.fromString(device.getAddress()).toByteArray(),
-                            addressType, result.isConnectable(), result.getRssi(), record.getBytes());
+                    byte[] packet = packet(result);
                     if (packet == null) return;
                     synchronized (BluetoothLink.this) {
                         if (closed || stopped || le == null || le.getFileDescriptor() != fd) return;
                         if (Os.write(fd, packet, 0, packet.length) == packet.length && result.isConnectable()) {
-                            Peripheral target = new Peripheral(device, record);
+                            Peripheral target = new Peripheral(result.getDevice(), result.getScanRecord());
                             if (!target.services.isEmpty()) peers.add(packet, target);
                         }
                     }

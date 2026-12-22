@@ -806,6 +806,10 @@ void* serve(void* opaque) {
   int power = connect_panel('P');
   if (power >= 0) close(power);
   int scan = -1, inquiry = -1, visibility = -1, accessory = -1;
+  // AirDrop senders the panel's own scan sees. It limits the guest's scans, and sharingd
+  // stops its server once it has not seen the sender for about 20 seconds.
+  int senders = -1;
+  Clock::time_point senders_retry{};
   bool offered = false, waiting = false;
   ClassicPairing classic;
   Central central;
@@ -849,12 +853,34 @@ void* serve(void* opaque) {
         if (timeout < 0 || left < timeout) timeout = left;
       }
     }
+    if (senders < 0 && state.discovering() && airdrop && airdrop()) {
+      auto now = Clock::now();
+      if (now >= senders_retry) {
+        senders = connect_panel('N');
+        senders_retry = now + std::chrono::seconds(5);
+      }
+      if (senders < 0) {  // the panel serves this while it has focus
+        int left = std::chrono::ceil<std::chrono::milliseconds>(senders_retry - now).count();
+        if (timeout < 0 || left < timeout) timeout = left;
+      }
+    }
     pollfd fds[] = {{commands, POLLIN, 0}, {scan, POLLIN, 0}, {events, 0, 0},
-                    {inquiry, POLLIN, 0}, {visibility, POLLIN, 0}, {central.panel, POLLIN, 0}};
-    int r = poll(fds, 6, timeout);
+                    {inquiry, POLLIN, 0}, {visibility, POLLIN, 0}, {central.panel, POLLIN, 0},
+                    {senders, POLLIN, 0}};
+    int r = poll(fds, 7, timeout);
     if (r < 0 && errno == EINTR) continue;
     if (r < 0 || fds[2].revents) break;
     if (!fds[0].revents) {
+      if (fds[6].revents) {
+        uint8_t record[9 + 62], reports[2 * (15 + 31)];
+        ssize_t n = recv(senders, record, sizeof record, MSG_TRUNC);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0) close(std::exchange(senders, -1));
+        else if (state.discovering()) {
+          unsigned size = advertisement(record, n, reports);
+          if (size && !send_event(events, reports, size) && errno != EAGAIN) break;
+        }
+      }
       if (fds[5].revents && !central.receive(events)) break;
       if (fds[4].revents && classic.stage == ClassicPairing::Audio) {
         if (!classic.receive(events, visibility)) break;
@@ -1028,6 +1054,7 @@ void* serve(void* opaque) {
     have = 0;
   }
   if (scan >= 0) close(scan);
+  if (senders >= 0) close(senders);
   if (inquiry >= 0) close(inquiry);
   if (accessory >= 0) close(accessory);
   if (visibility >= 0) close(visibility);

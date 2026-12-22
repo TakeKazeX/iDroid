@@ -35,6 +35,7 @@
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
+#include "network_route.h"
 #include "path.h"
 #include "signals.h"
 #include "threads.h"
@@ -362,6 +363,7 @@ int main(int argc, char** argv) {
     home_cores::until = shm::make<std::atomic<uint32_t>>();
   sandbox::init();
   if (bluetooth::socket_path) bluetooth::audio::init();
+  bluetooth::airdrop = [] { return trap::net_awdl().index != 0; };
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   trap::init_network_agents();
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel

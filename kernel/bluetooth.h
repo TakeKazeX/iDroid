@@ -9,6 +9,8 @@ namespace idroid::bluetooth {
 // Set once before launchd, only for a boot with the optional Bluetooth link.
 inline const char* socket_path = nullptr;
 inline std::atomic<bool> wireless_iap{false};
+// Whether the panel watches for AirDrop senders, or null.
+inline bool (*airdrop)() = nullptr;
 inline bool daemon(const char* path) { return !strcmp(path, "/usr/sbin/bluetoothd"); }
 bool supported(const char* machine, const char* build, const char* socket);
 

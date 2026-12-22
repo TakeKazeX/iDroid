@@ -395,6 +395,12 @@ flag, signed RSSI and up to 62 bytes of legacy advertising and scan response
 data. Android 12–14 lacks a public address-type API, so these releases use
 the public-address encoding.
 
+The panel limits these scans: each needs recent input and lasts ten seconds. An
+AirDrop receiver stops its server when it has not seen the sender for about
+20 seconds, so while **AirDrop link** is on the controller also keeps an `N`
+connection. It brings the same reports, only for the AirDrop senders that the
+panel's own scan sees.
+
 An `I` requests Classic discovery. Reports carry the address, Class of Device,
 signed RSSI and UTF-8 name. During a radio search only named devices seen in this search are
 reported, once each. On API 36.1 and later the panel checks the discovery

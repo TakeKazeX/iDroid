@@ -268,7 +268,9 @@ final class XosLink implements ServiceConnection {
     private final ScanCallback senders = new ScanCallback() {
         @Override public void onScanResult(int type, ScanResult result) {
             worker.execute(() -> {
-                if (current == XosLink.this && scanner != null) want(SENDER_MS);
+                if (current != XosLink.this || scanner == null) return;
+                BluetoothLink.reportSender(result);
+                want(SENDER_MS);
             });
         }
 

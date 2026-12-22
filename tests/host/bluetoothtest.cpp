@@ -167,6 +167,38 @@ int main() {
   close(peer);
   command(0xfe29, {1,2,1,2,9,0,0,0,0});
   assert(!ready(server, 25));  // a timed-out scan does not restart
+  // AirDrop senders have a connection of their own. It outlives the guest's scans, which drop
+  // what it brings while they are off, and comes back after the panel closes it.
+  airdrop = [] { return true; };
+  command(0x2001, {2,0,0,0,0,0,0,0});
+  auto accept_senders = [&] {
+    assert(ready(server, 6000));
+    int fd = accept(server, nullptr, nullptr);
+    assert(fd >= 0 && ready(fd) && read(fd, &byte, 1) == 1 && byte == 'N');
+    return fd;
+  };
+  int senders = accept_senders();
+  const Bytes sender{1,2,3,4,5,6,1,0,197,2,1,6};
+  const Bytes seen{4,62,15,2,1,3,1,6,5,4,3,2,1,3,2,1,6,197};
+  send_bytes(senders, sender);
+  assert(event(rx) == seen);
+  command(0x200c, {0,0});
+  send_bytes(senders, sender);
+  assert(!ready(rx, 25));
+  command(0x200c, {1,0});
+  assert(ready(server));
+  peer = accept(server, nullptr, nullptr);
+  assert(peer >= 0);
+  close(peer);
+  send_bytes(senders, sender);
+  assert(event(rx) == seen);
+  assert(!ready(server, 25));
+  close(senders);
+  senders = accept_senders();
+  send_bytes(senders, sender);
+  assert(event(rx) == seen);
+  airdrop = nullptr;
+  close(senders);
   command(0x0c03);
   auto inquiry = [&](uint8_t length, uint8_t count = 0, uint8_t status = 0) {
     send_bytes(tx, {1,1,4,5,0x33,0x8b,0x9e,length,count});
