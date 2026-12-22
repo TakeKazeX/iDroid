@@ -1087,28 +1087,16 @@ uint32_t default_host_ifindex() {
   return fallback_p2p > 1 ? fallback_p2p : 0;
 }
 
-// Bijection swapping guest en0 (4) and the active host interface so en0 resolves to a real
-// host interface while secondary host interfaces preserve distinct indices across round trips.
 uint32_t guest_ifindex_to_host(uint32_t gif) {
-  if (gif == 0 || gif == 1) return gif;
-  const uint32_t h_en0 = default_host_ifindex();
-  if (gif == kInterfaceIndex) return h_en0;
-  if (gif == kAwdlIndex) {
-    if (const auto awdl = net_awdl(); awdl.index) return awdl.host;
-  }
-  if (h_en0 > 1 && gif == h_en0) return kInterfaceIndex;
-  return gif;
+  if (gif <= 1) return gif;
+  const uint32_t en0 = default_host_ifindex();
+  return gif == kInterfaceIndex ? en0 : index_to_host(gif, en0, net_awdl());
 }
 
 uint32_t host_ifindex_to_guest(uint32_t hif) {
-  if (hif == 0 || hif == 1) return hif;
-  const uint32_t h_en0 = default_host_ifindex();
-  if (h_en0 > 1) {
-    if (hif == h_en0) return kInterfaceIndex;
-    if (hif == kInterfaceIndex) return h_en0;
-  }
-  if (hif == net_awdl().host) return kAwdlIndex;
-  return hif;
+  if (hif <= 1) return hif;
+  const uint32_t en0 = default_host_ifindex();
+  return hif == en0 ? kInterfaceIndex : index_to_guest(hif, en0, net_awdl());
 }
 
 // A connected datagram socket addressed to itself carries PF_ROUTE acknowledgements.

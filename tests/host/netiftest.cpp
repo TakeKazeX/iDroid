@@ -43,4 +43,22 @@ int main() {
   fixture.addr = 0;
   if (fixture.routed() || dump() != 0) return 3;
   puts("route interface replay: 3 cases ok");
+  // Every host interface comes back from the guest as itself, whichever indices en0 and xos0
+  // have, also those the guest keeps for its own (4 and 5), and with awdl0 idle or absent.
+  for (uint32_t en0 : {0u, 4u, 5u, 7u}) {
+    for (const AwdlInterface& awdl : {AwdlInterface{}, AwdlInterface{.index = kAwdlIndex},
+                                      AwdlInterface{.index = kAwdlIndex, .host = 17}}) {
+      for (uint32_t host = 1; host < 20; ++host) {
+        if (!en0 && host == kEthernetIndex) continue;  // the guest's en0 has no interface then
+        const uint32_t guest = index_to_guest(host, en0, awdl);
+        if (index_to_host(guest, en0, awdl) != host || (guest == kEthernetIndex) != (host == en0) ||
+            (awdl.index && (guest == kAwdlIndex) != (host == awdl.host))) {
+          fprintf(stderr, "interface index %u -> %u with en0 %u, xos0 %u: FAILED\n", host, guest, en0, awdl.host);
+          return 4;
+        }
+      }
+      if (awdl.index && index_to_host(kAwdlIndex, en0, awdl) != awdl.host) return 5;
+    }
+  }
+  puts("interface indices: ok");
 }

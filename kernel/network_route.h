@@ -43,4 +43,27 @@ struct AwdlInterface {
   uint32_t host = 0;  // xos0's index while it runs, or 0: no link and no address
 };
 AwdlInterface net_awdl();
+
+// Interface indices between the guest and the host. The guest's en0 is 4 and trades places with
+// the host interface behind it (en0). awdl0 is 5, so a host interface that would show as 5 is
+// kMovedIndex to the guest: every host index has a guest index of its own and leads back to it.
+inline constexpr uint32_t kEthernetIndex = 4, kMovedIndex = 0xffff;
+constexpr uint32_t index_to_host(uint32_t index, uint32_t en0, const AwdlInterface& awdl) {
+  if (index <= 1) return index;
+  if (index == kEthernetIndex) return en0;
+  if (awdl.index) {
+    if (index == kAwdlIndex) return awdl.host;
+    if (index == kMovedIndex) index = kAwdlIndex;
+  }
+  return en0 > 1 && index == en0 ? kEthernetIndex : index;
+}
+constexpr uint32_t index_to_guest(uint32_t index, uint32_t en0, const AwdlInterface& awdl) {
+  if (index <= 1) return index;
+  if (en0 > 1) {
+    if (index == en0) return kEthernetIndex;
+    if (index == kEthernetIndex) index = en0;
+  }
+  if (!awdl.index) return index;
+  return index == awdl.host ? kAwdlIndex : index == kAwdlIndex ? kMovedIndex : index;
+}
 }  // namespace idroid::trap
