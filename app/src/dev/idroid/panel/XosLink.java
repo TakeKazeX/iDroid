@@ -8,14 +8,24 @@ import android.bluetooth.le.AdvertiseCallback;
 import android.bluetooth.le.AdvertiseData;
 import android.bluetooth.le.AdvertiseSettings;
 import android.bluetooth.le.BluetoothLeAdvertiser;
+import android.bluetooth.le.BluetoothLeScanner;
+import android.bluetooth.le.ScanCallback;
+import android.bluetooth.le.ScanFilter;
+import android.bluetooth.le.ScanResult;
+import android.bluetooth.le.ScanSettings;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.FileObserver;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.File;
@@ -23,20 +33,39 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.ExecutorService;
+import java.util.Collections;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import rikka.shizuku.Shizuku;
 
-/** Serializes XOS ownership with Wi-Fi and privilege backend changes. */
+/**
+ * Starts the host's xos0 when AirDrop needs it, and stops it afterwards: AWDL shares the radio
+ * with Wi-Fi, and Mi Share needs the interface too. iOS's awdl0 is there all the time, with a link
+ * and an address while xos0 runs.
+ *
+ * A sender nearby advertises over Bluetooth while its AirDrop view is open, and the guest's own
+ * share sheet browses (ikernel touches airdrop-browse). Either starts xos0. It stops once neither
+ * has been seen for a while and nothing is being transferred.
+ */
 final class XosLink implements ServiceConnection {
     static final String KEY = "airdrop_xos";
-    private static final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private static final int APPLE = 0x004c, AIRDROP = 5;  // manufacturer data: type, length, body
+    // The guest says when a browse starts, not when it ends.
+    private static final int SENDER_MS = 60000, BROWSE_MS = 300000, CHECK_MS = 10000, RETRY_MS = 5000;
+    // In CHECK_MS. A peer keeps its connection open long afterwards, with about 16 KB in that time.
+    private static final int TRANSFER_BYTES = 1 << 16;
+    private static final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private static final HostPrivilege.Listener listener = tier -> refresh();
     private static XosLink current;
     private final Context context;
-    private final File snapshot;
+    private final File snapshot, browse;
     private FileObserver observer;
+    private BluetoothLeScanner scanner;
+    private boolean active;
+    private long wantedUntil, retryAt, lastBytes;
+    private static volatile int state;
     private Shizuku.UserServiceArgs binding;
     private IBinder server;
     private XosPeers peers;
@@ -52,6 +81,30 @@ final class XosLink implements ServiceConnection {
         context = app;
         snapshot = new File(Kernel.home(app), "network-awdl");
         snapshot.delete();
+        browse = new File(Kernel.home(app), "airdrop-browse");
+    }
+
+    /** What network-awdl tells the guest: 0 no awdl0, 1 no link, else xos0's host index. */
+    static int state() {
+        return state;
+    }
+
+    private void publish(int host, int mtu, String address) throws IOException {
+        File tmp = new File(snapshot.getPath() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write((host + " " + mtu + " " + address + "\n").getBytes(StandardCharsets.US_ASCII));
+        }
+        if (!tmp.renameTo(snapshot)) throw new IOException("Cannot publish awdl0");
+        state = Math.max(host, 1);
+        WifiLink.refresh();
+    }
+
+    private void publishIdle() {
+        try {
+            publish(0, 1450, "02:00:00:00:00:00");
+        } catch (IOException e) {
+            Log.e("iDroid", "Publishing awdl0", e);
+        }
     }
 
     static void start(Context app) {
@@ -72,10 +125,12 @@ final class XosLink implements ServiceConnection {
 
     @SuppressWarnings("deprecation")
     private void observeBrowser() {
-        observer = new FileObserver(snapshot.getPath(), FileObserver.ATTRIB) {
+        observer = new FileObserver(browse.getPath(), FileObserver.ATTRIB) {
             @Override public void onEvent(int event, String path) {
                 worker.execute(() -> {
-                    if (current == XosLink.this && observer == this) advertise();
+                    if (current != XosLink.this || observer != this) return;
+                    want(BROWSE_MS);
+                    if (active) advertise();
                 });
             }
         };
@@ -121,7 +176,7 @@ final class XosLink implements ServiceConnection {
     static void stop() {
         worker.execute(() -> {
             HostPrivilege.removeListener(listener);
-            if (current != null) current.release();
+            if (current != null) current.disconnect();
             current = null;
         });
     }
@@ -131,10 +186,11 @@ final class XosLink implements ServiceConnection {
                 .getBoolean(KEY, false);
         HostPrivilege.Tier next = enabled ? HostPrivilege.activeTier() : HostPrivilege.Tier.NONE;
         if (next == tier) return;
-        release();
+        disconnect();
         tier = next;
+        if (tier != HostPrivilege.Tier.NONE) publishIdle();
         if (tier == HostPrivilege.Tier.DIRECT_ROOT) {
-            acquire(HostPrivilege.rootServer());
+            connect(HostPrivilege.rootServer());
         } else if (tier == HostPrivilege.Tier.SHIZUKU_ROOT) {
             // Wrapping a service obtained by the app cannot work here. The
             // ServiceManager lookup itself requires the privileged SELinux domain.
@@ -151,13 +207,13 @@ final class XosLink implements ServiceConnection {
 
     @Override public void onServiceConnected(ComponentName name, IBinder service) {
         worker.execute(() -> {
-            if (binding != null && current == this) acquire(service);
+            if (binding != null && current == this) connect(service);
         });
     }
 
     @Override public void onServiceDisconnected(ComponentName name) {
         worker.execute(() -> {
-            if (current == this && binding != null) release();
+            if (current == this && binding != null) disconnect();
         });
     }
 
@@ -180,51 +236,152 @@ final class XosLink implements ServiceConnection {
         }
     }
 
-    private void acquire(IBinder service) {
+    private void connect(IBinder service) {
         if (service == null || service == server) return;
         server = service;
         try {
-            int index = request(true);
-            if (index == 0) {
-                release();
-                return;
-            }
-            NetworkInterface net = NetworkInterface.getByIndex(index);
+            browse.createNewFile();
+        } catch (IOException e) {
+            Log.e("iDroid", "Watching the guest's AirDrop browse", e);
+        }
+        observeBrowser();
+        IntentFilter filter = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
+        // The Bluetooth service can run outside the system UID.
+        if (Build.VERSION.SDK_INT >= 33)
+            context.registerReceiver(bluetooth, filter, Context.RECEIVER_EXPORTED);
+        else context.registerReceiver(bluetooth, filter);
+        scan();
+        Log.i("iDroid", "AirDrop waits for a sender via " + tier);
+    }
+
+    private final BroadcastReceiver bluetooth = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent intent) {
+            int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, 0);
+            worker.execute(() -> {
+                if (current != XosLink.this || server == null) return;
+                if (state == BluetoothAdapter.STATE_ON) scan();
+                else if (state == BluetoothAdapter.STATE_OFF) scanner = null;  // ended with the radio
+            });
+        }
+    };
+
+    private final ScanCallback senders = new ScanCallback() {
+        @Override public void onScanResult(int type, ScanResult result) {
+            worker.execute(() -> {
+                if (current == XosLink.this && scanner != null) want(SENDER_MS);
+            });
+        }
+
+        @Override public void onScanFailed(int error) {
+            Log.w("iDroid", "Scanning for AirDrop senders failed: " + error);
+        }
+    };
+
+    // Android pauses a scan without a filter while the screen is off. HyperOS pauses this one too:
+    // there, a sender is only seen with the screen on.
+    private void scan() {
+        if (scanner != null) return;
+        scanner = BluetoothLink.scanner(context);
+        if (scanner == null) return;
+        ScanFilter filter = new ScanFilter.Builder()
+                .setManufacturerData(APPLE, new byte[]{AIRDROP}, new byte[]{-1}).build();
+        ScanSettings settings = new ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_BALANCED).build();
+        try {
+            scanner.startScan(Collections.singletonList(filter), settings, senders);
+        } catch (SecurityException | IllegalStateException e) {
+            Log.w("iDroid", "Scanning for AirDrop senders", e);
+            scanner = null;
+        }
+    }
+
+    private void want(long ms) {
+        long now = SystemClock.elapsedRealtime();
+        wantedUntil = Math.max(wantedUntil, now + ms);
+        if (active || server == null || now < retryAt) return;
+        if (acquire()) worker.schedule(this::expire, CHECK_MS, TimeUnit.MILLISECONDS);
+        else retryAt = SystemClock.elapsedRealtime() + RETRY_MS;
+    }
+
+    private void expire() {
+        if (current != this || !active) return;
+        long now = SystemClock.elapsedRealtime(), bytes = bytes();
+        if (bytes - lastBytes > TRANSFER_BYTES) wantedUntil = Math.max(wantedUntil, now + SENDER_MS);
+        lastBytes = bytes;
+        if (now >= wantedUntil) release();
+        else worker.schedule(this::expire, CHECK_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private long bytes() {
+        Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(PrivilegeRootServer.DESCRIPTOR);
+            server.transact(PrivilegeRootServer.CODE_XOS_BYTES, data, reply, 0);
+            reply.readException();
+            return reply.readLong();
+        } catch (RemoteException e) {
+            return 0;  // the session went with its process
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    private boolean acquire() {
+        try {
+            int host = request(true);
+            if (host == 0) return false;
+            active = true;
+            lastBytes = 0;
+            NetworkInterface net = NetworkInterface.getByIndex(host);
             if (net == null || !"xos0".equals(net.getName())) throw new IOException("xos0 lost");
-            File tmp = new File(snapshot.getPath() + ".tmp");
-            String line = index + " " + net.getMTU()
-                    + (mac != null && !mac.isEmpty() ? " " + mac : "") + "\n";
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(line.getBytes(StandardCharsets.US_ASCII));
-            }
-            if (!tmp.renameTo(snapshot)) throw new IOException("Cannot publish awdl0");
-            peers = new XosPeers(net, service);
+            publish(host, net.getMTU(), mac);
+            peers = new XosPeers(net, server);
             peers.start();
-            observeBrowser();
             Log.i("iDroid", "awdl0 ready on xos0 via " + tier);
+            return true;
         } catch (IOException | RemoteException | RuntimeException e) {
             Log.e("iDroid", "Starting AWDL", e);
             release();
+            return false;
         }
     }
 
     private void release() {
-        if (observer != null) {
-            observer.stopWatching();
-            observer = null;
-        }
         stopAdvertising();
         if (peers != null) peers.finish();
         peers = null;
-        snapshot.delete();
+        if (!active) return;
+        active = false;
+        publishIdle();
+        try {
+            if (server.isBinderAlive()) request(false);
+        } catch (RemoteException | RuntimeException e) {
+            Log.w("iDroid", "Stopping AWDL", e);
+        }
+        Log.i("iDroid", "awdl0 stopped");
+    }
+
+    private void disconnect() {
+        release();
         tier = HostPrivilege.Tier.NONE;
+        snapshot.delete();
+        state = 0;
+        WifiLink.refresh();
+        wantedUntil = retryAt = 0;
         if (server != null) {
-            try {
-                if (server.isBinderAlive()) request(false);
-            } catch (RemoteException | RuntimeException e) {
-                Log.w("iDroid", "Stopping AWDL", e);
-            }
             server = null;
+            observer.stopWatching();
+            observer = null;
+            context.unregisterReceiver(bluetooth);
+            if (scanner != null) {
+                try {
+                    scanner.stopScan(senders);
+                } catch (SecurityException | IllegalStateException e) {
+                    Log.w("iDroid", "Stopping the scan for AirDrop senders", e);
+                }
+                scanner = null;
+            }
         }
         if (binding != null) {
             try {

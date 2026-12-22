@@ -54,7 +54,12 @@ static int policy_session(void) {
   return bad;
 }
 
+// awdl0 is there all the time, and has a path only while the host's interface runs.
 static int awdl_path(unsigned index) {
+  struct ifreq req = {.ifr_name = "awdl0"};
+  int s = socket(AF_INET6, SOCK_DGRAM, 0);
+  int up = !ioctl(s, SIOCGIFFLAGS, &req) && (req.ifr_flags & IFF_RUNNING);
+  close(s);
   int fd = syscall(501, 0);
   if (fd < 0) return 1;
   uint8_t params[] = {9, 5, 0, 0, 0, 'a', 'w', 'd', 'l', '0'};
@@ -75,8 +80,8 @@ static int awdl_path(unsigned index) {
            memcmp(result, "awdl0", 6) || result[32] != 4;
   }
   close(fd);
-  printf("AWDL path index %u flags %x\n", route, flags);
-  return bad || size < 9 || route != index || flags != (index ? 0x2a : 0);
+  printf("AWDL link %d path index %u flags %x\n", up, route, flags);
+  return bad || size < 9 || route != (up ? index : 0) || flags != (up ? 0x2a : 0);
 }
 #pragma clang diagnostic pop
 

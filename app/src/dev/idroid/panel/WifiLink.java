@@ -604,8 +604,8 @@ final class WifiLink {
         b.put(bssidBytes, 0, 6);
         b.put(associated ? security : SEC_UNKNOWN);
         b.put((byte) 0);  // reserved0
-        b.putInt(0);      // reserved[0]
-        b.putInt(0);      // reserved[1]
+        b.putInt(XosLink.state());
+        b.putInt(0);      // reserved
 
         synchronized (lock) {
             if (!started || reportSeq != seq) return;

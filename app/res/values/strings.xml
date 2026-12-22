@@ -419,7 +419,7 @@
     <string name="safemode_body_unknown">SpringBoard crashed repeatedly with tweaks enabled, so tweaks were temporarily disabled.\n\nOpen Sileo to remove recently installed tweaks.</string>
     <string name="settings_privilege">Privileged bridge (Shizuku / Root)</string>
     <string name="settings_awdl">AirDrop link (experimental)</string>
-    <string name="settings_awdl_detail">Requires XOS and Direct Root or Shizuku Root. Keeps AWDL active while iOS runs, which may interrupt Wi-Fi or Mi Share. Opening the share sheet can trigger a 30-second Bluetooth broadcast. File transfers are unverified.</string>
+    <string name="settings_awdl_detail">Requires XOS and Direct Root or Shizuku Root. Starts AWDL when a device nearby opens AirDrop or iOS shares, which may interrupt Wi-Fi or Mi Share for that time. Needs Bluetooth, and on some devices the screen on. Opening the share sheet can trigger a 30-second Bluetooth broadcast.</string>
     <string name="settings_privilege_help">Optional backend for unthrottled Wi-Fi scanning and privileged Wi-Fi status queries via Shizuku or Direct Root. Standard Android SDK APIs remain active when turned off or unavailable.</string>
     <string name="settings_priv_mode_off">Off (standard Android SDK)</string>
     <string name="settings_priv_mode_auto">Auto (Shizuku or Direct Root)</string>

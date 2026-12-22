@@ -47,11 +47,17 @@ constexpr uint32_t kKevClassNetwork = 1;
 constexpr uint32_t kKevClassIeee80211 = 6;
 constexpr uint32_t kKevSubclassInet = 1;
 constexpr uint32_t kKevSubclassDl = 2;
+constexpr uint32_t kKevSubclassInet6 = 6;
 constexpr uint32_t kKevSubclass80211 = 1;
 
 constexpr uint32_t kKevInetNewAddr = 1;
 constexpr uint32_t kKevInetAddrDeleted = 3;
 
+constexpr uint32_t kKevInet6AddrDeleted = 3;
+constexpr uint32_t kKevInet6NewLlAddr = 4;
+
+constexpr uint32_t kKevDlIfAttached = 9;
+constexpr uint32_t kKevDlIfDetached = 11;
 constexpr uint32_t kKevDlLinkOff = 12;
 constexpr uint32_t kKevDlLinkOn = 13;
 
@@ -166,6 +172,7 @@ struct Shared {
   Report report{};
   uint32_t effective_ipv4_addr = 0;
   uint32_t effective_ipv4_mask = 0;
+  uint32_t awdl_index = 0, awdl_host = 0;  // trap::AwdlInterface, as the guest was last told
   uint64_t last_scan_cmd_ms = 0;
   bool has_latest_scans = false;
   uint32_t latest_scan_seq = 0;
@@ -328,6 +335,35 @@ void push_inet_event_locked(uint32_t code, uint32_t addr, uint32_t mask) {
   d.broadcast = addr | ~m;
   d.dst = 0;
   push_shared_event_locked(kKevClassNetwork, kKevSubclassInet, code, &d, sizeof d);
+}
+
+// awdl0's link and address come and go with the host's xos0. configd reads the interface's
+// addresses again on these events, and mDNSResponder follows what configd publishes.
+bool push_awdl_events_locked(const trap::AwdlInterface& awdl) {
+  const uint32_t index = awdl.index, host = awdl.host;
+  const uint32_t prev_index = g_shared->awdl_index, prev_host = g_shared->awdl_host;
+  if (prev_index == index && prev_host == host) return false;
+  struct {  // XNU netinet6/in6_var.h kev_in6_data, whose addresses configd does not read
+    NetEventData iface;
+    uint8_t rest[144];
+  } d{};
+  static_assert(sizeof d == 168);
+  d.iface.if_family = 2;
+  memcpy(d.iface.if_name, "awdl", 5);
+  if (prev_host && prev_host != host) {
+    push_shared_event_locked(kKevClassNetwork, kKevSubclassInet6, kKevInet6AddrDeleted, &d, sizeof d);
+    push_shared_event_locked(kKevClassNetwork, kKevSubclassDl, kKevDlLinkOff, &d.iface, sizeof d.iface);
+  }
+  if (prev_index != index)
+    push_shared_event_locked(kKevClassNetwork, kKevSubclassDl, index ? kKevDlIfAttached : kKevDlIfDetached,
+                             &d.iface, sizeof d.iface);
+  if (host && prev_host != host) {
+    push_shared_event_locked(kKevClassNetwork, kKevSubclassDl, kKevDlLinkOn, &d.iface, sizeof d.iface);
+    push_shared_event_locked(kKevClassNetwork, kKevSubclassInet6, kKevInet6NewLlAddr, &d, sizeof d);
+  }
+  g_shared->awdl_index = index;
+  g_shared->awdl_host = host;
+  return true;
 }
 
 void deliver_event_to_local_sockets(const SharedEvent& ev) {
@@ -869,20 +905,26 @@ Sys handle_set_a80211(const A80211Req& req) {
       auto data = gp<uint8_t>(req.req_data);
       uint32_t role;
       memcpy(&role, data + 12, sizeof role);
-      if (role != 6 || !trap::net_awdl().index) return Sys::fail(d::ENOTSUP_);
+      const auto awdl = trap::net_awdl();
+      if (role != 6 || !awdl.index) return Sys::fail(d::ENOTSUP_);
       memcpy(data + 16, "awdl0", 6);
-      // XNU net/net_kev.h: KEV_DL_IF_ATTACHED, then KEV_DL_LINK_ON.
+      // XNU net/net_kev.h: KEV_DL_IF_ATTACHED, then KEV_DL_LINK_ON with a link.
       NetEventData iface{};
       iface.if_family = 2;
       memcpy(iface.if_name, "awdl", 5);
       {
         shm::Hold hold(g_shared->lock);
-        push_shared_event_locked(kKevClassNetwork, kKevSubclassDl, 9, &iface, sizeof iface);
-        push_shared_event_locked(kKevClassNetwork, kKevSubclassDl, kKevDlLinkOn, &iface, sizeof iface);
+        push_shared_event_locked(kKevClassNetwork, kKevSubclassDl, kKevDlIfAttached, &iface, sizeof iface);
+        if (awdl.host)
+          push_shared_event_locked(kKevClassNetwork, kKevSubclassDl, kKevDlLinkOn, &iface, sizeof iface);
       }
       shm::futex_wake_all(&g_shared->event_seq);
       return Sys::ok();
     }
+    case 293:  // the low latency interface (llw0) beside awdl0: there is none
+      // Told it was made, 24B156 wifip2pd waits 30 s for it to appear, and rapportd, which asks
+      // wifip2pd for awdl0's state, takes no AirDrop meanwhile.
+      return Sys::fail(d::ENOTSUP_);
     case 10:   // SCAN_REQ
     case 86: { // SCAN_REQ_MULTIPLE
       if (!powered()) return Sys::fail(d::ENXIO_);
@@ -1107,8 +1149,10 @@ void report_scans(uint32_t scan_seq, const ScanEntry* entries, size_t count) {
 void report(const Report& r) {
   uint32_t eff_addr = 0, eff_mask = 0;
   trap::net_en0_ipv4(&eff_addr, &eff_mask);
+  const auto awdl = trap::net_awdl();
   bool first = false;
   bool notify_events = false;
+  bool awdl_changed = false;
   {
     shm::Hold hold(g_shared->lock);
     first = !g_shared->has_report;
@@ -1127,10 +1171,15 @@ void report(const Report& r) {
     if (!first) {
       notify_events = push_transition_locked(prev, now_eff, prev_eff_addr, prev_eff_mask, eff_addr,
                                              eff_mask);
+      awdl_changed = push_awdl_events_locked(awdl);
+    } else {
+      g_shared->awdl_index = awdl.index;
+      g_shared->awdl_host = awdl.host;
     }
   }
   shm::futex_wake_all(&g_shared->generation);
-  if (notify_events) shm::futex_wake_all(&g_shared->event_seq);
+  if (awdl_changed) logf("ikernel: awdl0 %s", awdl.host ? "up" : awdl.index ? "down" : "absent");
+  if (notify_events || awdl_changed) shm::futex_wake_all(&g_shared->event_seq);
 
   if (first || notify_events) {
     // This log is shared in bug reports. Keep network names and addresses out of it.

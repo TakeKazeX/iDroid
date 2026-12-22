@@ -336,6 +336,8 @@ void test_socket_and_security() {
   check(!a80211_get(12, caps, sizeof caps).err && (caps[4] & 1) &&
             !a80211_set(94, vif, sizeof vif).err &&
             !memcmp(g_guest_mem + 256 + 16, "awdl0", 6), "AWDL virtual interface on XOS");
+  uint8_t low_latency[24] = {};
+  check(a80211_set(293, low_latency, sizeof low_latency).err != 0, "no low latency interface beside awdl0");
   trap::awdl = {};
 
   // STATE (13), ASSOCIATE_RESULT (21), RSSI (16) dBm unit, RSSI_BOUNDS (106).
@@ -443,6 +445,35 @@ void test_events_and_handover() {
   KevMsg msg{};
   check(recv_kev(fd_80211, &msg) && msg.event_code == 4,
         "initial 802.11 LINK_CHANGED delivered on filter setup");
+
+  // awdl0's link and address follow the host's xos0: each change is told once.
+  int fd_inet6 = open_filtered_kev(1, 6);
+  wifi::Report same{};
+  wifi::current(&same);
+  trap::awdl = {5, 1450};
+  wifi::report(same);
+  wifi::report(same);
+  check(recv_kev(fd_dl, &msg) && msg.event_code == 9 && !memcmp(msg.data + 8, "awdl", 5),
+        "KEV_DL_IF_ATTACHED for awdl0");
+  check(!recv_kev(fd_dl, &msg, 100) && !recv_kev(fd_inet6, &msg, 100), "no link or address without xos0");
+  trap::awdl.host = 17;
+  wifi::report(same);
+  check(recv_kev(fd_dl, &msg) && msg.event_code == 13, "KEV_DL_LINK_ON for awdl0");
+  check(recv_kev(fd_inet6, &msg) && msg.event_code == 4 && msg.total_size == 24 + 168,
+        "KEV_INET6_NEW_LL_ADDR for awdl0");
+  check(!recv_kev(fd_dl, &msg, 100), "awdl0 linked once");
+  trap::awdl.host = 18;
+  wifi::report(same);
+  check(recv_kev(fd_dl, &msg) && msg.event_code == 12 && recv_kev(fd_dl, &msg) && msg.event_code == 13 &&
+            recv_kev(fd_inet6, &msg) && msg.event_code == 3 && recv_kev(fd_inet6, &msg) &&
+            msg.event_code == 4, "another xos0 is a new link and address");
+  trap::awdl = {};
+  wifi::report(same);
+  check(recv_kev(fd_inet6, &msg) && msg.event_code == 3, "KEV_INET6_ADDR_DELETED for awdl0");
+  check(recv_kev(fd_dl, &msg) && msg.event_code == 12, "KEV_DL_LINK_OFF for awdl0");
+  check(recv_kev(fd_dl, &msg) && msg.event_code == 11, "KEV_DL_IF_DETACHED for awdl0");
+  wifi::on_fd_closed(fd_inet6);
+  close(fd_inet6);
 
   // The guest's POWER request is kept for the guest: Android's radio is not its to switch.
   // A request for the state it already sees makes no event, as wifid reasserts power on

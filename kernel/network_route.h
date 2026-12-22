@@ -33,10 +33,14 @@ struct NetworkRoute {
 };
 NetworkRoute network_route();
 
+// iOS's awdl0, as on a phone: there from boot to shutdown under one index, as services stay
+// registered by it, while the host's xos0 behind it comes and goes with an index of its own.
+inline constexpr uint32_t kAwdlIndex = 5;
 struct AwdlInterface {
-  uint32_t index = 0, mtu = 0;
+  uint32_t index = 0, mtu = 0;  // index: kAwdlIndex, or 0 without AirDrop
   uint8_t mac[6]{};
   uint8_t mac_len = 0;
+  uint32_t host = 0;  // xos0's index while it runs, or 0: no link and no address
 };
 AwdlInterface net_awdl();
 }  // namespace idroid::trap

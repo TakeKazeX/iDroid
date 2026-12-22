@@ -25,6 +25,7 @@ import android.os.ServiceManager;
 import android.system.Os;
 import android.util.Log;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
@@ -45,6 +46,7 @@ public final class PrivilegeRootServer extends Binder {
     static final int CODE_SHUTDOWN = IBinder.FIRST_CALL_TRANSACTION + 4; // 5
     static final int CODE_XOS = IBinder.FIRST_CALL_TRANSACTION + 5;
     static final int CODE_XOS_MDNS = IBinder.FIRST_CALL_TRANSACTION + 6;  // one way
+    static final int CODE_XOS_BYTES = IBinder.FIRST_CALL_TRANSACTION + 7;
     private XosSession xos;
 
     private synchronized int setXos(boolean enable, int uid) {
@@ -151,6 +153,20 @@ public final class PrivilegeRootServer extends Binder {
             } finally {
                 Binder.restoreCallingIdentity(ident);
             }
+            return true;
+        }
+        if (code == CODE_XOS_BYTES) {
+            data.enforceInterface(DESCRIPTOR);
+            long bytes = 0;
+            try {
+                synchronized (this) {
+                    if (xos != null) bytes = xos.bytes();
+                }
+            } catch (IOException e) {
+                Log.w("iDroidPriv", "Reading xos0's counters", e);
+            }
+            reply.writeNoException();
+            reply.writeLong(bytes);
             return true;
         }
         if (code == CODE_XOS_MDNS) {

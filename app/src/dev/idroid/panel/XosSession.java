@@ -20,6 +20,9 @@ import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.Collections;
 
 /** One exclusive AWDL session in the host's XOS service. Run in the privilege process. */
@@ -105,6 +108,15 @@ final class XosSession implements AutoCloseable {
         } catch (ErrnoException e) {
             throw new IOException(e);
         }
+    }
+
+    /** What xos0 has received and sent. */
+    long bytes() throws IOException {
+        long sum = 0;
+        for (String name : new String[]{"rx_bytes", "tx_bytes"})
+            sum += Long.parseLong(new String(Files.readAllBytes(
+                    Paths.get("/sys/class/net/xos0/statistics", name)), StandardCharsets.US_ASCII).trim());
+        return sum;
     }
 
     String mac() {

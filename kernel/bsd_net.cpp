@@ -139,6 +139,14 @@ static bool has_owned_agent() {
          !strcmp(g_exe_path, "/usr/libexec/rapportd");
 }
 
+// The panel starts xos0 for an AirDrop browse, and advertises it over Bluetooth.
+static void signal_browse(const BrowseAgent* browse) {
+  if (browse != g_agents[kAgentAirDrop]) return;
+  char file[path::kMax + 32];
+  snprintf(file, sizeof file, "%s/../airdrop-browse", path::root());
+  utimensat(AT_FDCWD, file, nullptr, 0);
+}
+
 static BrowseAgent* browser_domain(const char* domain) {
   if (!strncmp(domain, "com.apple.airdrop", 32)) return g_agents[kAgentAirDrop];
   if (!strncmp(domain, "com.apple.rapport.browse", 32)) return g_agents[kAgentRapportBrowse];
@@ -180,8 +188,9 @@ AwdlInterface net_awdl() {
   int fields = fscanf(f, "%u %u %x:%x:%x:%x:%x:%x",
                       &host, &mtu, &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]);
   fclose(f);
-  if (fields < 2 || host <= 1 || if_nametoindex("xos0") != host) return {};
-  AwdlInterface out{net_host_ifindex_to_guest(host), mtu};
+  if (fields < 2) return {};
+  AwdlInterface out{kAwdlIndex, mtu};
+  if (host > 1 && if_nametoindex("xos0") == host) out.host = host;
   if (fields == 8) {
     for (int i = 0; i < 6; ++i) out.mac[i] = static_cast<uint8_t>(m[i]);
     out.mac_len = 6;
@@ -1084,6 +1093,9 @@ uint32_t guest_ifindex_to_host(uint32_t gif) {
   if (gif == 0 || gif == 1) return gif;
   const uint32_t h_en0 = default_host_ifindex();
   if (gif == kInterfaceIndex) return h_en0;
+  if (gif == kAwdlIndex) {
+    if (const auto awdl = net_awdl(); awdl.index) return awdl.host;
+  }
   if (h_en0 > 1 && gif == h_en0) return kInterfaceIndex;
   return gif;
 }
@@ -1095,6 +1107,7 @@ uint32_t host_ifindex_to_guest(uint32_t hif) {
     if (hif == h_en0) return kInterfaceIndex;
     if (hif == kInterfaceIndex) return h_en0;
   }
+  if (hif == net_awdl().host) return kAwdlIndex;
   return hif;
 }
 
@@ -2734,33 +2747,22 @@ bool loopback(const sockaddr_storage& ss) {
   return true;  // not an Internet socket: nothing arrives from outside
 }
 
-// True when a socket's IPv6 interface binding targets the active awdl0 host link.
-bool awdl_host_ifname(uint32_t bound_if, char out[IFNAMSIZ]) {
-  const auto awdl = net_awdl();
-  if (!awdl.index || bound_if != awdl.index) return false;
-  const uint32_t hif = guest_ifindex_to_host(awdl.index);
-  return hif != 0 && if_indextoname(hif, out) != nullptr;
-}
-
 // Listening sockets take connections from inside the device only, except sockets explicitly
-// bound via IPV6_BOUND_IF to the active awdl0 link. The firmware's launchd listens for
+// bound via IPV6_BOUND_IF to awdl0. The firmware's launchd listens for
 // lockdownd (62078) and remote pairing on every interface; on the Android device that would
-// put them on its Wi-Fi. Bound to lo (or the awdl0 host interface) where the host allows it
-// (unprivileged since Linux 5.7), so that nothing from outside is even queued; accept_socket
-// turns away what arrives where it does not.
+// put them on its Wi-Fi. Bound to lo where the host allows it (unprivileged since Linux 5.7),
+// so that nothing from outside is even queued; accept_socket turns away what arrives where it
+// does not. A listener on awdl0 outlives the xos0 of the moment and cannot be bound again to
+// the next one, so accept_socket alone looks after it.
 Sys listen_socket(int fd, int backlog) {
   int domain = 0;
   socklen_t len = sizeof domain;
   if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6)) {
-    char target[IFNAMSIZ] = "lo";
-    if (domain == AF_INET6) {
-      if (auto meta = socket_meta(fd, false); meta) {
-        if (!awdl_host_ifname(meta->ipv6_bound_if.load(), target))
-          strcpy(target, "lo");
-      }
-    }
-    if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, target, strlen(target) + 1) != 0)
-      ILOG(kMissing, "listen fd %d: not bound to %s (%s)", fd, target, strerror(errno));
+    auto meta = domain == AF_INET6 ? socket_meta(fd, false) : nullptr;
+    const uint32_t bound = meta ? meta->ipv6_bound_if.load() : 0;
+    if (!(bound && bound == net_awdl().index) &&
+        setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", sizeof "lo") != 0)
+      ILOG(kMissing, "listen fd %d: not bound to lo (%s)", fd, strerror(errno));
   }
   return host(listen(fd, backlog));
 }
@@ -2773,18 +2775,18 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   int conn = accept(fd, peer.ptr(), &peer.len);
   if (conn < 0) return Sys::fail(d::err(errno));
   // Through the loopback interface everything is the device's own, whatever address it used.
-  // A socket bound to awdl0 also takes link-local peers arriving on that host interface.
+  // A socket bound to awdl0 also takes link-local peers arriving on its host interface.
   char dev[IFNAMSIZ] = {};
   socklen_t dev_len = sizeof dev;
   bool local = false;
-  if (!getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len)) {
-    if (!strcmp(dev, "lo")) {
-      local = true;
-    } else if (auto meta = socket_meta(fd, false); meta) {
-      char awdl_name[IFNAMSIZ] = {};
-      if (awdl_host_ifname(meta->ipv6_bound_if.load(), awdl_name) && !strcmp(dev, awdl_name))
-        local = true;
-    }
+  if (!getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len) && !strcmp(dev, "lo")) {
+    local = true;
+  } else if (peer.storage.ss_family == AF_INET6) {
+    const auto awdl = net_awdl();
+    const auto* from = reinterpret_cast<const sockaddr_in6*>(peer.ptr());
+    auto meta = socket_meta(fd, false);
+    local = meta && awdl.host && meta->ipv6_bound_if.load() == awdl.index &&
+            IN6_IS_ADDR_LINKLOCAL(&from->sin6_addr) && from->sin6_scope_id == awdl.host;
   }
   if (!local && !loopback(peer.storage)) {
     close(conn);
@@ -3788,6 +3790,7 @@ struct NecpClient {
   bool awdl;         // routes through awdl0 instead of en0 (requires_awdl)
   uint16_t nparams;
   uint32_t revision;    // of the browse result last read
+  uint32_t agent;       // agent_generation() of browse when last read
   BrowseAgent* browse;  // the network agent that serves it, or null
   uint64_t claimer;  // the unique id of the process its creator delegated it to, or 0
   uint8_t params[kNecpParametersMax];
@@ -3864,6 +3867,7 @@ BrowseAgent* browse_client(const uint8_t* id, const uint8_t* params, size_t size
         r.path_size = r.revision = r.assigned_size = 0;
         r.owner = proc::self_pid();
         r.size = size;
+        signal_browse(matched);  // before awdl0 is there, a browse gets no flow
         return matched;
       }
       return nullptr;
@@ -3895,10 +3899,7 @@ int browse_message(BrowseAgent* browse, BrowseAgent::Request& request, const uin
   close(fd);
   if (!error && flow) {
     memcpy(request.assertion, flow, 16);
-    // Notify the panel's BLE advertiser without changing the published interface.
-    char file[path::kMax + 32];
-    snprintf(file, sizeof file, "%s/../network-awdl", path::root());
-    if (browse == g_agents[kAgentAirDrop]) utimensat(AT_FDCWD, file, nullptr, 0);
+    signal_browse(browse);
   }
   return error;
 }
@@ -4236,11 +4237,22 @@ uint64_t g_route_last_up = 0;      // guarded by g_necp_lock
 NetworkRoute g_route_last;       // guarded by g_necp_lock
 bool g_route_seen_up = false;      // guarded by g_necp_lock
 
+// The registration of an agent its clients' results name, or 0 before there is one.
+// browse->lock is held.
+uint32_t agent_generation(const BrowseAgent* browse) {
+  return browse->length && !memcmp(browse->registration, browse->uuid, 16) ? browse->generation : 0;
+}
+
 void update_browse_results(NecpState& state) {
   for (auto& c : state.clients()) {
     auto* browse = c.browse;
     if (!c.browse) continue;
     shm::Hold guard(browse->lock);
+    // The agent's process registers it, at boot often after the client is there.
+    if (const uint32_t agent = agent_generation(browse); agent != c.agent) {
+      c.read = false;
+      c.agent = agent;
+    }
     for (auto& r : browse->requests) {
       if (r.size && !memcmp(c.id, r.client, 16) && r.revision != c.revision) {
         c.read = false;
@@ -4325,7 +4337,7 @@ void refresh_route() {
     necp_withdraw_claimed(state, desc.fds.front().number);
     update_browse_results(state);
     state.sync(desc.fds.front().number);
-    if (state.awdl.index != awdl.index) {
+    if (state.awdl.index != awdl.index || state.awdl.host != awdl.host) {
       state.awdl = awdl;
       for (auto& c : state.clients()) if (c.awdl) c.read = false;
       state.sync(desc.fds.front().number);
@@ -4506,15 +4518,14 @@ size_t necp_result(const NecpClient& client, const NecpState& state, uint8_t* ou
     n += 5 + length;
   };
   auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
-  const bool up = client.awdl ? state.awdl.index != 0 : state.route.routed();
+  const bool up = client.awdl ? state.awdl.host != 0 : state.route.routed();
   // Only the default network has global Internet. AWDL is direct, IPv6-only.
   put32(7, up ? (client.awdl ? 0x2au : 0x100024u) : 0u);
   put(1, client.id, 16);      // CLIENT_ID
   put32(2, 1);                // POLICY_RESULT: pass
   if (auto* browse = client.browse) {
     shm::Hold guard(browse->lock);
-    const bool match = browse->length && !memcmp(browse->registration, browse->uuid, 16);
-    if (match) {
+    if (agent_generation(browse)) {
       uint8_t agent[20];
       memcpy(agent, &browse->generation, 4);
       memcpy(agent + 4, browse->uuid, 16);
@@ -4525,7 +4536,7 @@ size_t necp_result(const NecpClient& client, const NecpState& state, uint8_t* ou
     const uint32_t index = client.awdl ? state.awdl.index : kInterfaceIndex;
     put32(5, index);  // INTERFACE_INDEX
     put32(10, client.awdl ? state.awdl.mtu : 1500);  // EFFECTIVE_MTU
-    const uint32_t iface[2] = {client.awdl ? 1u : state.generation, index};
+    const uint32_t iface[2] = {client.awdl ? state.awdl.host : state.generation, index};
     put(8, iface, sizeof iface);
   }
   if (auto* browse = client.browse) {
@@ -4545,7 +4556,7 @@ size_t necp_result(const NecpClient& client, const NecpState& state, uint8_t* ou
       n += 4;
       put(16, r.flow, 16);
       put32(7, 0xc0);  // assigned and viable
-      uint32_t iface[] = {1, state.awdl.index};
+      uint32_t iface[] = {state.awdl.host, state.awdl.index};
       put(8, iface, sizeof iface);
       uint8_t agent[20];
       memcpy(agent, &browse->generation, 4);
@@ -4665,7 +4676,7 @@ Sys necp_action(const uint64_t* a) {
     else {
       auto awdl = net_awdl();
       if (!awdl.index || req_index != awdl.index) return Sys::fail(d::ENOENT_);
-      iface = {"awdl0", awdl.index, 1, 4, 0, 0x2200, awdl.mtu};  // IPv6, multicast
+      iface = {"awdl0", awdl.index, awdl.host, 4, 0, 0x2200, awdl.mtu};  // IPv6, multicast
     }
     memset(buf, 0, size);
     memcpy(buf, &iface, sizeof iface);

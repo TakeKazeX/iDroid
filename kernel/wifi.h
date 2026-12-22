@@ -48,7 +48,8 @@ struct Report {
   uint8_t bssid[6];     // AP MAC address
   uint8_t security;     // Security enum value (0 = unknown)
   uint8_t reserved0;    // padding for 4-byte alignment
-  uint32_t reserved[2]; // must be 0
+  uint32_t awdl;        // changes with network-awdl, so that a change of it is a new report
+  uint32_t reserved;    // must be 0
 };
 static_assert(sizeof(Report) == 84);
 
