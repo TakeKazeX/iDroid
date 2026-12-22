@@ -148,7 +148,10 @@ STUBS.update({
         }
     """,
     "android.os.Process": "public static int myUid() { return 42; }",
-    "dev.idroid.panel.Kernel": "static java.io.File home(android.content.Context c) { return new java.io.File(\".\"); }",
+    "dev.idroid.panel.Kernel": """
+        static java.io.File home(android.content.Context c) { return new java.io.File("."); }
+        static boolean bluetooth() { return false; }
+    """,
     "dev.idroid.panel.Device": """
         static Device current(android.content.Context c) { return new Device(); }
         boolean ios() { return false; }

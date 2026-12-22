@@ -88,7 +88,7 @@ public final class SettingsActivity extends Activity {
     private TextView updateDetail, logsDetail, desktopDetail, macTouchDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private Dialogs.Modal crashes;
-    private static final int REQUEST_LAN = 37;
+    private static final int REQUEST_LAN = 37, REQUEST_AIRDROP = 38;
     private static final String LAN = android.Manifest.permission.ACCESS_LOCAL_NETWORK;
     private TextView lanDetail, locationDetail;
     private DisplayManager displayManager;
@@ -532,12 +532,29 @@ public final class SettingsActivity extends Activity {
 
     // ---- the pages ----
 
+    /** AirDrop is seen through the guest's Bluetooth, which only the iPhone has. */
+    private boolean airDrop() {
+        return Device.current(this) == Device.PHONE && BluetoothLink.supported(this);
+    }
+
+    private void setAirDrop(boolean on) {
+        getSharedPreferences("panel", MODE_PRIVATE).edit().putBoolean(XosLink.KEY, on).apply();
+        XosLink.refresh();
+    }
+
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == REQUEST_LAN && results.length > 0) {
             getSharedPreferences("panel", MODE_PRIVATE).edit().putBoolean("lanAsked", true).apply();
             if (lanDetail != null) lanDetail.setText(lanSummary());
+        } else if (request == REQUEST_AIRDROP) {
+            boolean granted = XosLink.missingPermissions(this).length == 0;
+            if (granted) setAirDrop(true);
+            render();
+            if (!granted && results.length > 0)
+                Dialogs.builder(this).setTitle(R.string.settings_awdl).setMessage(R.string.settings_awdl_denied)
+                        .setPositiveButton(android.R.string.ok, null).show();
         } else if (request == MicLink.REQUEST) {
             boolean granted = results.length > 0 &&
                     results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
@@ -1240,7 +1257,7 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.settings_privilege,
                         "privilege shizuku root adb 权限 提权", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
-                indexSetting(R.string.settings_awdl,
+                if (airDrop()) indexSetting(R.string.settings_awdl,
                         "airdrop awdl xos0 隔空投送", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
                 indexSetting(R.string.location_access,
@@ -1828,12 +1845,14 @@ public final class SettingsActivity extends Activity {
             LinearLayout priv = group(null);
             ui.row(priv, getString(R.string.settings_privilege), privilegeStatusText(),
                     R.string.settings_privilege_help, v -> choosePrivilegeMode());
-            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            ui.switchRow(priv, getString(R.string.settings_awdl), getString(R.string.settings_awdl_detail),
-                    prefs.getBoolean(XosLink.KEY, false), (button, checked) -> {
-                        prefs.edit().putBoolean(XosLink.KEY, checked).apply();
-                        XosLink.refresh();
-                    });
+            if (airDrop())
+                ui.switchRow(priv, getString(R.string.settings_awdl), getString(R.string.settings_awdl_detail),
+                        getSharedPreferences("panel", MODE_PRIVATE).getBoolean(XosLink.KEY, false),
+                        (button, checked) -> {
+                            String[] missing = XosLink.missingPermissions(this);
+                            if (checked && missing.length > 0) requestPermissions(missing, REQUEST_AIRDROP);
+                            else setAirDrop(checked);
+                        });
         }
         g = group(null);
         if (current.ios())

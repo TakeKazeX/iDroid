@@ -672,7 +672,17 @@ the app's network access:
   leaves proxy management to macOS.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
-  Android device's network.
+  Android device's network. With **AirDrop link** on there is one exception: a socket that
+  iOS binds to `awdl0` (`IPV6_BOUND_IF`), as sharingd's AirDrop server is, also accepts
+  link-local IPv6 peers that arrive on the host's `xos0`, and on no other interface.
+- `awdl0` is there from boot, under index 5, while the host's `xos0` comes and goes. The
+  panel writes `xos0`'s index, MTU and MAC to `network-awdl` beside the root (index 0: no
+  link). A host interface with index 5 is 65535 to the guest.
+- Multicast DNS on `awdl0`: `idroid-dns` hands `.local` names and lookups on that interface to
+  `mDNSResponder`, which sends to the group itself. Multicast is often lost on `xos0`, so the
+  panel (`XosPeers`) also carries the guest's queries to each AirDrop peer by unicast, sends it
+  the guest's answers in frames of its own (`XosSession`, in the root process), and hands what
+  peers answer to the guest as multicast that does not leave the device.
 - A UDP socket bound to `127.0.0.1` at a port below 1024 (which Android does not let an app
   bind) is a local datagram socket in the boot's shared memory directory (`udp<port>`, beside
   the root or under `--scratch`), so other apps on the phone cannot reach it, as nothing

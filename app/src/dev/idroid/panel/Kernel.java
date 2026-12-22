@@ -46,6 +46,7 @@ final class Kernel {
     private static boolean shuttingDown;  // terminal for this app process, guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static volatile int carPlayBluetoothBoot = -1;
+    private static volatile boolean bluetooth;
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
     private static final Object exitLock = new Object();  // guards unexpected-exit analysis per boot
     private static int analyzedBoot;
@@ -58,6 +59,11 @@ final class Kernel {
 
     static boolean gpuRequired() {
         return gpuRequired;
+    }
+
+    /** Whether the running guest has the Bluetooth controller (kernel/bluetooth.cpp). */
+    static boolean bluetooth() {
+        return bluetooth;
     }
 
     private Kernel() { }
@@ -135,6 +141,7 @@ final class Kernel {
                 synchronized (bootLock) {
                     reattachBoot = ++generation;
                 }
+                bluetooth = current == Device.PHONE && BluetoothLink.supported(c);
                 WifiLink.start(c);
                 watchReattached(c.getApplicationContext(), new File(home(c), "ikernel.reboot"), reattachBoot);
             }
@@ -156,6 +163,7 @@ final class Kernel {
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
         SafeModeNotice.forget(c);
+        XosLink.forget(c);
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         OrientationLockSync.forget(c);
         new InstallJobs(home).discardPreviews();
@@ -182,7 +190,7 @@ final class Kernel {
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
         // Let iOS own its Bluetooth switch even before Android grants radio access.
-        boolean bluetooth = device == Device.PHONE && !safe && BluetoothLink.supported(c);
+        bluetooth = device == Device.PHONE && !safe && BluetoothLink.supported(c);
         boolean enableIap = bluetooth && wirelessIap && android.os.Build.VERSION.SDK_INT >= 36 && program.isEmpty();
         if (bluetooth) {
             cmd.add("--bluetooth-socket");

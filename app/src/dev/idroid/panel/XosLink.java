@@ -36,7 +36,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import rikka.shizuku.Shizuku;
 
@@ -65,6 +67,7 @@ final class XosLink implements ServiceConnection {
     private BluetoothLeScanner scanner;
     private boolean active;
     private long wantedUntil, retryAt, lastBytes;
+    private ScheduledFuture<?> check;
     private static volatile int state;
     private Shizuku.UserServiceArgs binding;
     private IBinder server;
@@ -79,9 +82,26 @@ final class XosLink implements ServiceConnection {
 
     private XosLink(Context app) {
         context = app;
-        snapshot = new File(Kernel.home(app), "network-awdl");
+        snapshot = snapshot(app);
         snapshot.delete();
         browse = new File(Kernel.home(app), "airdrop-browse");
+    }
+
+    private static File snapshot(Context c) {
+        return new File(Kernel.home(c), "network-awdl");
+    }
+
+    /** Before a boot: what an app process that was killed left is not this system's. */
+    static void forget(Context c) {
+        snapshot(c).delete();
+    }
+
+    /** The Nearby devices permissions still to be granted, none if there are all. */
+    static String[] missingPermissions(Context c) {
+        return Stream.of(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT,
+                        Manifest.permission.BLUETOOTH_ADVERTISE)
+                .filter(p -> c.checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED)
+                .toArray(String[]::new);
     }
 
     /** What network-awdl tells the guest: 0 no awdl0, 1 no link, else xos0's host index. */
@@ -117,6 +137,7 @@ final class XosLink implements ServiceConnection {
         });
     }
 
+    /** After a change of the setting, the privilege or the Bluetooth permissions. */
     static void refresh() {
         worker.execute(() -> {
             if (current != null) current.update();
@@ -185,7 +206,11 @@ final class XosLink implements ServiceConnection {
         boolean enabled = context.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getBoolean(KEY, false);
         HostPrivilege.Tier next = enabled ? HostPrivilege.activeTier() : HostPrivilege.Tier.NONE;
-        if (next == tier) return;
+        if (next == HostPrivilege.Tier.SHIZUKU_ADB) next = HostPrivilege.Tier.NONE;  // xos0 needs root
+        if (next == tier) {
+            if (server != null) scan();  // the permission may have come since
+            return;
+        }
         disconnect();
         tier = next;
         if (tier != HostPrivilege.Tier.NONE) publishIdle();
@@ -199,8 +224,9 @@ final class XosLink implements ServiceConnection {
             try {
                 Shizuku.bindUserService(binding, this);
             } catch (RuntimeException e) {
-                binding = null;
                 Log.e("iDroid", "Binding XOS UserService", e);
+                binding = null;
+                disconnect();
             }
         }
     }
@@ -301,7 +327,7 @@ final class XosLink implements ServiceConnection {
         long now = SystemClock.elapsedRealtime();
         wantedUntil = Math.max(wantedUntil, now + ms);
         if (active || server == null || now < retryAt) return;
-        if (acquire()) worker.schedule(this::expire, CHECK_MS, TimeUnit.MILLISECONDS);
+        if (acquire()) check = worker.schedule(this::expire, CHECK_MS, TimeUnit.MILLISECONDS);
         else retryAt = SystemClock.elapsedRealtime() + RETRY_MS;
     }
 
@@ -311,7 +337,7 @@ final class XosLink implements ServiceConnection {
         if (bytes - lastBytes > TRANSFER_BYTES) wantedUntil = Math.max(wantedUntil, now + SENDER_MS);
         lastBytes = bytes;
         if (now >= wantedUntil) release();
-        else worker.schedule(this::expire, CHECK_MS, TimeUnit.MILLISECONDS);
+        else check = worker.schedule(this::expire, CHECK_MS, TimeUnit.MILLISECONDS);
     }
 
     private long bytes() {
@@ -355,6 +381,8 @@ final class XosLink implements ServiceConnection {
         peers = null;
         if (!active) return;
         active = false;
+        if (check != null) check.cancel(false);
+        check = null;
         publishIdle();
         try {
             if (server.isBinderAlive()) request(false);

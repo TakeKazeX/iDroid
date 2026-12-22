@@ -113,7 +113,7 @@ final class WifiLink {
         synchronized (WifiLink.class) {
             if (ios) {
                 HostPrivilege.onWifiLinkStarted(c);
-                XosLink.start(app);
+                if (Kernel.bluetooth()) XosLink.start(app);
             }
             if (instance != null) return;
             instance = link = new WifiLink(app);

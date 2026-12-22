@@ -41,6 +41,7 @@ final class BluetoothPower {
     void focus(boolean foreground) {
         focused = foreground;
         pairing.focus(foreground);
+        if (foreground) XosLink.refresh();  // back from a permission prompt or Android's settings
         if (foreground && pending == WAIT_FOCUS) authorized();
         // A system prompt obscures the panel. No radio work is allowed
         // until we have both a grant and focus. onStop always disconnects.
